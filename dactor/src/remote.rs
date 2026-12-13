@@ -510,12 +510,60 @@ pub fn receive_envelope_body(
     envelope: &WireEnvelope,
     registry: &crate::type_registry::TypeRegistry,
 ) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+    registry
+        .remote_authentication()
+        .check_legacy_ingress()
+        .map_err(|e| SerializationError::new(e.to_string()))?;
+    registry.deserialize(&envelope.message_type, &envelope.body)
+}
+
+/// Session-aware receive helper. Authenticate/authorize before decoding the body.
+///
+/// Use the same configuration as the listener/runtime. Deserialize headers only
+/// after this succeeds; do not treat `WireHeaders::to_headers` as admission.
+pub fn receive_envelope_body_authenticated(
+    envelope: &WireEnvelope,
+    registry: &crate::type_registry::TypeRegistry,
+    session: &crate::RemoteSession,
+) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+    registry
+        .remote_authentication()
+        .authorize(Some(session), crate::RemotePermission::Receive(envelope))
+        .map_err(|e| SerializationError::new(e.to_string()))?;
     registry.deserialize(&envelope.message_type, &envelope.body)
 }
 
 /// Receive-side with version checking: deserialize a [`WireEnvelope`]'s body,
 /// applying version migration if a [`MessageVersionHandler`] is registered.
 pub fn receive_envelope_body_versioned(
+    envelope: &WireEnvelope,
+    registry: &crate::type_registry::TypeRegistry,
+    version_handlers: &std::collections::HashMap<String, Box<dyn MessageVersionHandler>>,
+    expected_version: Option<u32>,
+) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+    registry
+        .remote_authentication()
+        .check_legacy_ingress()
+        .map_err(|e| SerializationError::new(e.to_string()))?;
+    decode_envelope_body_versioned(envelope, registry, version_handlers, expected_version)
+}
+
+/// Session-aware versioned receive helper; admission precedes migration callbacks.
+pub fn receive_envelope_body_versioned_authenticated(
+    envelope: &WireEnvelope,
+    registry: &crate::type_registry::TypeRegistry,
+    version_handlers: &std::collections::HashMap<String, Box<dyn MessageVersionHandler>>,
+    expected_version: Option<u32>,
+    session: &crate::RemoteSession,
+) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+    registry
+        .remote_authentication()
+        .authorize(Some(session), crate::RemotePermission::Receive(envelope))
+        .map_err(|e| SerializationError::new(e.to_string()))?;
+    decode_envelope_body_versioned(envelope, registry, version_handlers, expected_version)
+}
+
+fn decode_envelope_body_versioned(
     envelope: &WireEnvelope,
     registry: &crate::type_registry::TypeRegistry,
     version_handlers: &std::collections::HashMap<String, Box<dyn MessageVersionHandler>>,

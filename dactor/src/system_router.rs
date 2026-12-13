@@ -120,6 +120,126 @@ pub trait SystemMessageRouter: Send + Sync {
         &self,
         envelope: WireEnvelope,
     ) -> Result<RoutingOutcome, RoutingError>;
+
+    /// Route with evidence from the actual authenticated transport session.
+    ///
+    /// The default rejects rather than silently discarding identity in older
+    /// implementations. Built-in adapters implement both entry points.
+    async fn route_system_envelope_authenticated(
+        &self,
+        _envelope: WireEnvelope,
+        _session: &crate::RemoteSession,
+    ) -> Result<RoutingOutcome, RoutingError> {
+        Err(RoutingError::new(
+            "router does not support authenticated ingress",
+        ))
+    }
+}
+
+/// Shared admission for built-in routers, before native manager dispatch.
+pub fn authorize_watch(
+    config: &crate::RemoteAuthentication,
+    session: Option<&crate::RemoteSession>,
+    target: &ActorId,
+    watcher: &ActorId,
+    unwatch: bool,
+) -> Result<(), crate::RemoteAuthenticationError> {
+    let permission = if unwatch {
+        crate::RemotePermission::Unwatch { target, watcher }
+    } else {
+        crate::RemotePermission::Watch { target, watcher }
+    };
+    let peer = config.authorize(session, permission)?;
+    if peer.is_some_and(|peer| *peer.node_id() != watcher.node) {
+        return Err(crate::RemoteAuthenticationError::new(
+            "watcher does not belong to authenticated peer",
+        ));
+    }
+    Ok(())
+}
+
+/// Shared admission for built-in routers, before native manager dispatch.
+pub fn authorize_system_envelope(
+    config: &crate::RemoteAuthentication,
+    envelope: &WireEnvelope,
+    session: Option<&crate::RemoteSession>,
+) -> Result<(), RoutingError> {
+    use crate::RemotePermission;
+    use system_actors::*;
+
+    let peer = config
+        .authorize(session, RemotePermission::Receive(envelope))
+        .map_err(|e| RoutingError::new(e.to_string()))?;
+    validate_system_message_type(&envelope.message_type)?;
+    let Some(peer) = peer else {
+        return Ok(());
+    };
+    let decode_error = |e: crate::remote::SerializationError| RoutingError::new(e.to_string());
+    let result = match envelope.message_type.as_str() {
+        SYSTEM_MSG_TYPE_SPAWN => {
+            let request =
+                crate::proto::decode_spawn_request(&envelope.body).map_err(decode_error)?;
+            config.check_permission(&peer, RemotePermission::Spawn(&request))
+        }
+        SYSTEM_MSG_TYPE_WATCH => {
+            let request =
+                crate::proto::decode_watch_request(&envelope.body).map_err(decode_error)?;
+            if request.watcher.node != *peer.node_id() {
+                return Err(RoutingError::new(
+                    "watcher does not belong to authenticated peer",
+                ));
+            }
+            config.check_permission(
+                &peer,
+                RemotePermission::Watch {
+                    target: &request.target,
+                    watcher: &request.watcher,
+                },
+            )
+        }
+        SYSTEM_MSG_TYPE_UNWATCH => {
+            let request =
+                crate::proto::decode_unwatch_request(&envelope.body).map_err(decode_error)?;
+            if request.watcher.node != *peer.node_id() {
+                return Err(RoutingError::new(
+                    "watcher does not belong to authenticated peer",
+                ));
+            }
+            config.check_permission(
+                &peer,
+                RemotePermission::Unwatch {
+                    target: &request.target,
+                    watcher: &request.watcher,
+                },
+            )
+        }
+        SYSTEM_MSG_TYPE_CANCEL => {
+            let request =
+                crate::proto::decode_cancel_request(&envelope.body).map_err(decode_error)?;
+            let id = request
+                .request_id
+                .ok_or_else(|| RoutingError::new("CancelRequest missing request_id"))?;
+            config.check_permission(&peer, RemotePermission::Cancel(&id))
+        }
+        SYSTEM_MSG_TYPE_CONNECT_PEER => {
+            let (node, address) =
+                crate::proto::decode_connect_peer(&envelope.body).map_err(decode_error)?;
+            config.check_permission(
+                &peer,
+                RemotePermission::ConnectPeer {
+                    node: &node,
+                    address: address.as_deref(),
+                },
+            )
+        }
+        SYSTEM_MSG_TYPE_DISCONNECT_PEER => {
+            let node =
+                crate::proto::decode_disconnect_peer(&envelope.body).map_err(decode_error)?;
+            config.check_permission(&peer, RemotePermission::DisconnectPeer(&node))
+        }
+        _ => unreachable!("validated system message type"),
+    };
+    result.map_err(|e| RoutingError::new(e.to_string()))
 }
 
 /// Validates that an envelope carries a known system message type and returns

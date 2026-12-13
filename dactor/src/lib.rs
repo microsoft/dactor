@@ -66,6 +66,8 @@ pub mod proto;
 pub mod registry;
 /// Remote actor types, wire format, and cluster discovery.
 pub mod remote;
+/// Opt-in remote authentication and operation authorization.
+pub mod remote_authentication;
 /// Remote actor reference for cross-node communication.
 pub mod remote_ref;
 /// Shared runtime helpers for adapter implementations.
@@ -165,9 +167,16 @@ pub use registry::ActorRegistry;
 pub use remote::{build_ask_envelope, build_tell_envelope, build_wire_envelope, JsonSerializer};
 pub use remote::{receive_envelope_body, receive_envelope_body_versioned};
 pub use remote::{
+    receive_envelope_body_authenticated, receive_envelope_body_versioned_authenticated,
+};
+pub use remote::{
     ClusterDiscovery, ClusterState, DiscoveredPeer, DiscoveryError, HeaderRegistry,
     MessageSerializer, MessageVersionHandler, PeerVersionInfo, RemoteMessage, SerializationError,
     StaticSeeds, WireEnvelope, WireHeaders,
+};
+pub use remote_authentication::{
+    AllowAuthenticatedPeers, RemoteAuthentication, RemoteAuthenticationError, RemoteAuthorizer,
+    RemotePeerVerifier, RemotePermission, RemoteSession, VerifiedPeer,
 };
 pub use remote_ref::{
     ActorRefEnvelope, ActorRefTypeMismatch, RemoteActorRef, RemoteActorRefBuilder,
@@ -194,6 +203,7 @@ pub use throttle::ActorRateLimiter;
 pub use timer::TimerHandle;
 pub use timer::{send_after, send_interval};
 pub use tokio_util::sync::CancellationToken;
+pub use transport::AuthenticatedTransport;
 pub use transport::{InMemoryTransport, Transport, TransportError, TransportRegistry};
 #[cfg(feature = "serde")]
 pub use type_registry::JsonActorFactory;

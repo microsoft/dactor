@@ -47,6 +47,7 @@ pub type FactoryFn =
 ///
 /// Also stores [`ErasedActorFactory`] instances for remote actor spawning.
 pub struct TypeRegistry {
+    remote_authentication: crate::RemoteAuthentication,
     /// Message type name → deserializer function.
     deserializers: HashMap<String, DeserializerFn>,
     /// Actor type name → closure-based factory (legacy API).
@@ -59,10 +60,23 @@ impl TypeRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self {
+            remote_authentication: crate::RemoteAuthentication::default(),
             deserializers: HashMap::new(),
             factories: HashMap::new(),
             actor_factories: HashMap::new(),
         }
+    }
+
+    /// Configure authentication for envelope receive helpers before listener startup.
+    /// Low-level registry/factory methods remain trusted local APIs, not ingress.
+    pub fn with_remote_authentication(mut self, config: crate::RemoteAuthentication) -> Self {
+        self.remote_authentication = config;
+        self
+    }
+
+    /// Authentication configuration used by remote receive helpers.
+    pub fn remote_authentication(&self) -> &crate::RemoteAuthentication {
+        &self.remote_authentication
     }
 
     /// Register a deserializer function for a message type.
@@ -176,6 +190,7 @@ impl TypeRegistry {
     }
 
     /// Look up an actor factory by type name and create an actor from bytes.
+    /// This is a trusted local primitive, not authenticated remote ingress.
     pub fn create_actor(
         &self,
         type_name: &str,
@@ -185,6 +200,32 @@ impl TypeRegistry {
             SerializationError::new(format!("no actor factory registered for '{type_name}'"))
         })?;
         factory(args_bytes)
+    }
+
+    /// Authenticated remote admission for closure-based factories.
+    pub fn create_remote_actor(
+        &self,
+        request: &crate::system_actors::SpawnRequest,
+        session: Option<&crate::RemoteSession>,
+    ) -> Result<Box<dyn Any + Send>, SerializationError> {
+        self.remote_authentication
+            .authorize(session, crate::RemotePermission::Spawn(request))
+            .map_err(|e| SerializationError::new(e.to_string()))?;
+        self.create_actor(&request.type_name, &request.args_bytes)
+    }
+
+    /// Authenticated remote admission for factories using locally resolved deps.
+    /// Authorization precedes argument decoding and factory invocation.
+    pub fn create_remote_actor_with_deps(
+        &self,
+        request: &crate::system_actors::SpawnRequest,
+        deps: Box<dyn Any + Send>,
+        session: Option<&crate::RemoteSession>,
+    ) -> Result<Box<dyn Any + Send>, SerializationError> {
+        self.remote_authentication
+            .authorize(session, crate::RemotePermission::Spawn(request))
+            .map_err(|e| SerializationError::new(e.to_string()))?;
+        self.create_actor_with_deps(&request.type_name, &request.args_bytes, deps)
     }
 
     /// Check if a factory is registered for an actor type name.
