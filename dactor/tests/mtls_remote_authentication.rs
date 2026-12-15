@@ -41,6 +41,7 @@ fn pair(
     client_auth: bool,
     trusted: bool,
 ) -> (ClientConnection, ServerConnection, CertificateDer<'static>) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let client = generate_simple_self_signed(vec!["client".into()]).unwrap();
     let other = generate_simple_self_signed(vec!["other".into()]).unwrap();
@@ -48,7 +49,10 @@ fn pair(
     let client_cert = client.cert.der().clone();
     let mut client_roots = RootCertStore::empty();
     client_roots.add(server_cert.clone()).unwrap();
-    let client_config = ClientConfig::builder().with_root_certificates(client_roots);
+    let client_config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(client_roots);
     let client_config = if client_auth {
         client_config
             .with_client_auth_cert(
@@ -67,10 +71,15 @@ fn pair(
             other.cert.der().clone()
         })
         .unwrap();
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(server_roots))
-        .build()
-        .unwrap();
-    let server_config = ServerConfig::builder()
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(server_roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(verifier)
         .with_single_cert(
             vec![server_cert],
