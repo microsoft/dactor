@@ -149,12 +149,7 @@ pub fn authorize_watch(
     } else {
         crate::RemotePermission::Watch { target, watcher }
     };
-    let peer = config.authorize(session, permission)?;
-    if peer.is_some_and(|peer| *peer.node_id() != watcher.node) {
-        return Err(crate::RemoteAuthenticationError::new(
-            "watcher does not belong to authenticated peer",
-        ));
-    }
+    config.authorize(session, permission)?;
     Ok(())
 }
 
@@ -184,11 +179,6 @@ pub fn authorize_system_envelope(
         SYSTEM_MSG_TYPE_WATCH => {
             let request =
                 crate::proto::decode_watch_request(&envelope.body).map_err(decode_error)?;
-            if request.watcher.node != *peer.node_id() {
-                return Err(RoutingError::new(
-                    "watcher does not belong to authenticated peer",
-                ));
-            }
             config.check_permission(
                 &peer,
                 RemotePermission::Watch {
@@ -200,11 +190,6 @@ pub fn authorize_system_envelope(
         SYSTEM_MSG_TYPE_UNWATCH => {
             let request =
                 crate::proto::decode_unwatch_request(&envelope.body).map_err(decode_error)?;
-            if request.watcher.node != *peer.node_id() {
-                return Err(RoutingError::new(
-                    "watcher does not belong to authenticated peer",
-                ));
-            }
             config.check_permission(
                 &peer,
                 RemotePermission::Unwatch {

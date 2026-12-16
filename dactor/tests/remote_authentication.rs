@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dactor::system_actors::*;
 use dactor::system_router::authorize_system_envelope;
@@ -82,6 +82,224 @@ fn invalid_configuration_and_evidence_fail_closed() {
         .authorize(None, RemotePermission::Receive(&e))
         .unwrap()
         .is_none());
+}
+
+struct DenyAll(Arc<AtomicUsize>);
+impl RemoteAuthorizer for DenyAll {
+    fn allows(&self, _: &VerifiedPeer, _: &RemotePermission<'_>) -> bool {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+#[test]
+fn authorization_modes_never_disable_authentication_or_accept_missing_policy() {
+    for mode in [
+        RemoteAuthorizationMode::Disabled,
+        RemoteAuthorizationMode::Audit,
+        RemoteAuthorizationMode::Enforce,
+    ] {
+        let config = RemoteAuthentication::new_with_authorization_mode(
+            true,
+            mode,
+            Some(Arc::new(TestVerifier)),
+            Some(Arc::new(Restricted)),
+        )
+        .unwrap();
+        let e = envelope("app", vec![]);
+        assert!(config
+            .authorize(None, RemotePermission::Receive(&e))
+            .is_err());
+        for evidence in [
+            RemoteSession::new(Arc::new(())),
+            RemoteSession::new(Arc::new(NodeId(String::new()))),
+        ] {
+            assert!(config
+                .authorize(Some(&evidence), RemotePermission::Receive(&e))
+                .is_err());
+        }
+        assert!(config.check_legacy_ingress().is_err());
+    }
+    let disabled = RemoteAuthentication::default();
+    assert!(disabled
+        .set_authorization_mode(RemoteAuthorizationMode::Audit)
+        .is_err());
+    assert!(RemoteAuthentication::new_with_authorization_mode(
+        false,
+        RemoteAuthorizationMode::Audit,
+        None,
+        None,
+    )
+    .is_err());
+    for mode in [
+        RemoteAuthorizationMode::Audit,
+        RemoteAuthorizationMode::Enforce,
+    ] {
+        assert!(RemoteAuthentication::new_with_authorization_mode(
+            true,
+            mode,
+            Some(Arc::new(TestVerifier)),
+            None,
+        )
+        .is_err());
+    }
+    let authentication_only = RemoteAuthentication::new_with_authorization_mode(
+        true,
+        RemoteAuthorizationMode::Disabled,
+        Some(Arc::new(TestVerifier)),
+        None,
+    )
+    .unwrap();
+    assert!(authentication_only
+        .set_authorization_mode(RemoteAuthorizationMode::Enforce)
+        .is_err());
+    let e = envelope("app", vec![]);
+    let session = RemoteSession::new(Arc::new(NodeId("trusted".into())));
+    assert!(authentication_only
+        .authorize(Some(&session), RemotePermission::Receive(&e))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn live_authorization_rollout_is_shared_with_existing_registry_and_audits_denials() {
+    use tracing::{span, Event, Metadata, Subscriber};
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "dactor::authorization"
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    write!(&mut self.0, "{}={value:?};", field.name()).unwrap();
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    let evaluated = Arc::new(AtomicUsize::new(0));
+    let decoded = Arc::new(AtomicUsize::new(0));
+    let authentication = RemoteAuthentication::new_with_authorization_mode(
+        true,
+        RemoteAuthorizationMode::Disabled,
+        Some(Arc::new(TestVerifier)),
+        Some(Arc::new(DenyAll(evaluated.clone()))),
+    )
+    .unwrap();
+    let handle = authentication.clone();
+    let mut registry =
+        type_registry::TypeRegistry::new().with_remote_authentication(authentication);
+    let calls = decoded.clone();
+    registry.register("app", move |_| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(42_u64))
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Capture(events.clone()), || {
+        let e = envelope("app", b"secret body must not enter audit logs".to_vec());
+        let session = RemoteSession::new(Arc::new(NodeId("trusted".into())));
+        assert!(receive_envelope_body_authenticated(&e, &registry, &session).is_ok());
+        assert_eq!(evaluated.load(Ordering::Relaxed), 0);
+        handle
+            .set_authorization_mode(RemoteAuthorizationMode::Audit)
+            .unwrap();
+        assert!(receive_envelope_body_authenticated(&e, &registry, &session).is_ok());
+        handle
+            .set_authorization_mode(RemoteAuthorizationMode::Enforce)
+            .unwrap();
+        assert!(receive_envelope_body_authenticated(&e, &registry, &session).is_err());
+        handle
+            .set_authorization_mode(RemoteAuthorizationMode::Audit)
+            .unwrap();
+        assert!(receive_envelope_body_authenticated(&e, &registry, &session).is_ok());
+    });
+    assert_eq!(evaluated.load(Ordering::Relaxed), 3);
+    assert_eq!(decoded.load(Ordering::Relaxed), 3);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        assert!(event.contains("permission=\"receive\""));
+        assert!(event.contains("peer=Node(trusted)"));
+        assert!(event.contains("mode=\"audit\""));
+        assert!(event.contains("operation is not authorized"));
+        assert!(!event.contains("secret body"));
+    }
+}
+
+#[test]
+fn watcher_ownership_and_system_permissions_follow_authorization_mode() {
+    let session = RemoteSession::new(Arc::new(NodeId("trusted".into())));
+    let config = config();
+    let target = ActorId {
+        node: NodeId("local".into()),
+        local: 1,
+    };
+    let watcher = ActorId {
+        node: NodeId("spoofed".into()),
+        local: 2,
+    };
+    for mode in [
+        RemoteAuthorizationMode::Disabled,
+        RemoteAuthorizationMode::Audit,
+        RemoteAuthorizationMode::Enforce,
+    ] {
+        config.set_authorization_mode(mode).unwrap();
+        let accepted = mode != RemoteAuthorizationMode::Enforce;
+        for unwatch in [false, true] {
+            assert_eq!(
+                system_router::authorize_watch(&config, Some(&session), &target, &watcher, unwatch)
+                    .is_ok(),
+                accepted
+            );
+            let (kind, body) = if unwatch {
+                (
+                    SYSTEM_MSG_TYPE_UNWATCH,
+                    proto::encode_unwatch_request(UnwatchRequest {
+                        target: target.clone(),
+                        watcher: watcher.clone(),
+                    }),
+                )
+            } else {
+                (
+                    SYSTEM_MSG_TYPE_WATCH,
+                    proto::encode_watch_request(WatchRequest {
+                        target: target.clone(),
+                        watcher: watcher.clone(),
+                    }),
+                )
+            };
+            assert_eq!(
+                authorize_system_envelope(&config, &envelope(kind, body), Some(&session)).is_ok(),
+                accepted
+            );
+        }
+        let e = envelope(
+            SYSTEM_MSG_TYPE_CONNECT_PEER,
+            proto::encode_connect_peer(&NodeId("other".into()), Some("endpoint")),
+        );
+        assert_eq!(
+            authorize_system_envelope(&config, &e, Some(&session)).is_ok(),
+            accepted
+        );
+    }
 }
 
 #[test]
@@ -254,7 +472,9 @@ fn both_factory_styles_are_gated_before_application_execution() {
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let mut registry = type_registry::TypeRegistry::new().with_remote_authentication(config());
+    let authentication = config();
+    let mut registry =
+        type_registry::TypeRegistry::new().with_remote_authentication(authentication.clone());
     registry.register_factory("allowed", move |_| {
         counted.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(42_u64))
@@ -286,6 +506,23 @@ fn both_factory_styles_are_gated_before_application_execution() {
         .create_remote_actor_with_deps(&request, Box::new(()), Some(&trusted))
         .is_ok());
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+    authentication
+        .set_authorization_mode(RemoteAuthorizationMode::Audit)
+        .unwrap();
+    assert!(registry
+        .create_remote_actor(&request, Some(&untrusted))
+        .is_ok());
+    assert!(registry
+        .create_remote_actor_with_deps(&request, Box::new(()), Some(&untrusted))
+        .is_ok());
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    authentication
+        .set_authorization_mode(RemoteAuthorizationMode::Enforce)
+        .unwrap();
+    assert!(registry
+        .create_remote_actor(&request, Some(&untrusted))
+        .is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
 #[async_trait]
 impl transport::Transport for ReplyTransport {
@@ -379,10 +616,63 @@ async fn unsupported_authenticated_transport_never_downgrades() {
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let transport = AuthenticatedTransport::new(Arc::new(LegacyTransport(calls.clone())), config());
-    assert!(transport
-        .send_request(&NodeId("trusted".into()), envelope("app", vec![]))
-        .await
-        .is_err());
+    let authentication = config();
+    let transport = AuthenticatedTransport::new(
+        Arc::new(LegacyTransport(calls.clone())),
+        authentication.clone(),
+    );
+    for mode in [
+        RemoteAuthorizationMode::Disabled,
+        RemoteAuthorizationMode::Audit,
+        RemoteAuthorizationMode::Enforce,
+    ] {
+        authentication.set_authorization_mode(mode).unwrap();
+        assert!(transport
+            .send_request(&NodeId("trusted".into()), envelope("app", vec![]))
+            .await
+            .is_err());
+    }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn live_reply_authorization_modes_preserve_identity_and_request_correlation() {
+    use transport::Transport;
+    let authentication = RemoteAuthentication::new(
+        true,
+        Some(Arc::new(TestVerifier)),
+        Some(Arc::new(DenyAll(Arc::new(AtomicUsize::new(0))))),
+    )
+    .unwrap();
+    let transport = AuthenticatedTransport::new(
+        Arc::new(ReplyTransport {
+            identity: "trusted",
+            wrong_id: false,
+        }),
+        authentication.clone(),
+    );
+    for mode in [
+        RemoteAuthorizationMode::Disabled,
+        RemoteAuthorizationMode::Audit,
+        RemoteAuthorizationMode::Enforce,
+    ] {
+        authentication.set_authorization_mode(mode).unwrap();
+        assert_eq!(
+            transport
+                .send_request(&NodeId("trusted".into()), envelope("app", vec![]))
+                .await
+                .is_ok(),
+            mode != RemoteAuthorizationMode::Enforce
+        );
+        for (identity, wrong_id) in [("other-node", false), ("trusted", true), ("", false)] {
+            let bad = AuthenticatedTransport::new(
+                Arc::new(ReplyTransport { identity, wrong_id }),
+                authentication.clone(),
+            );
+            assert!(bad
+                .send_request(&NodeId("trusted".into()), envelope("app", vec![]))
+                .await
+                .is_err());
+        }
+    }
 }

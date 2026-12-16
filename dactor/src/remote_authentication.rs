@@ -1,10 +1,7 @@
-//! Opt-in authentication and authorization at the remote ingress boundary.
-//!
-//! Transport implementations supply connection evidence out of band. A
-//! configured verifier maps that evidence to an authenticated node identity;
-//! dactor does not perform TLS, decrypt payloads, or trust identity headers.
+#![doc = include_str!("../../docs/remote-authentication.md")]
 
 use std::any::Any;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::node::{ActorId, NodeId};
@@ -84,7 +81,7 @@ impl VerifiedPeer {
 ///
 /// `Receive` is checked before any body decoding. System operations then check
 /// their specific permission after protobuf decoding, but before factory calls,
-/// manager mutation, or mailbox admission. Policies must allow both stages.
+/// manager mutation, or mailbox admission. Enforced policies must allow both stages.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RemotePermission<'a> {
@@ -104,18 +101,22 @@ pub enum RemotePermission<'a> {
     },
     /// Cancel a request.
     Cancel(&'a str),
-    /// Change peer topology.
+    /// Change peer topology. The target node/address are not bound to the caller;
+    /// policies must explicitly authorize the caller, target and destination.
     ConnectPeer {
         node: &'a NodeId,
         address: Option<&'a str>,
     },
-    /// Disconnect a peer.
+    /// Disconnect a peer. The target node need not be the authenticated caller.
     DisconnectPeer(&'a NodeId),
     /// Accept a reply from the expected remote node.
     Reply(&'a WireEnvelope),
 }
 
 /// Explicit deployment authorization policy for authenticated remote peers.
+///
+/// Match unrecognized [`RemotePermission`] variants with `_ => false`, because
+/// the enum is non-exhaustive. `_ => true` silently grants future permissions.
 pub trait RemoteAuthorizer: Send + Sync + 'static {
     /// Return true only when the authenticated peer has this permission.
     fn allows(&self, peer: &VerifiedPeer, permission: &RemotePermission<'_>) -> bool;
@@ -132,16 +133,32 @@ impl RemoteAuthorizer for AllowAuthenticatedPeers {
     }
 }
 
+/// Staged operation authorization, independent of transport authentication.
+///
+/// Authentication and RPC peer/request-ID validation remain mandatory whenever
+/// authentication is enabled, including in `Disabled` and `Audit` modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RemoteAuthorizationMode {
+    /// Admit authenticated operations without evaluating permissions.
+    Disabled,
+    /// Evaluate permissions and log would-be denials, but admit the operation.
+    Audit,
+    /// Reject operations denied by policy or watcher ownership checks.
+    Enforce,
+}
+
 #[derive(Clone)]
 struct RequiredAuthentication {
     verifier: Arc<dyn RemotePeerVerifier>,
-    authorizer: Arc<dyn RemoteAuthorizer>,
+    authorizer: Option<Arc<dyn RemoteAuthorizer>>,
+    authorization_mode: Arc<AtomicU8>,
 }
 
-/// Immutable runtime/listener authentication configuration, disabled by default.
+/// Runtime/listener authentication configuration, disabled by default.
 ///
-/// Configure before starting listeners/system actors. Changing policy on live
-/// connections requires draining and reconnecting; this API has no hot toggle.
+/// Configure authentication and the authorizer before starting listeners/system
+/// actors. Only the authorization mode can change live, across all clones.
 #[derive(Clone, Default)]
 pub struct RemoteAuthentication {
     required: Option<RequiredAuthentication>,
@@ -156,22 +173,49 @@ impl RemoteAuthentication {
         verifier: Option<Arc<dyn RemotePeerVerifier>>,
         authorizer: Option<Arc<dyn RemoteAuthorizer>>,
     ) -> Result<Self, RemoteAuthenticationError> {
+        Self::new_with_authorization_mode(
+            enabled,
+            if enabled {
+                RemoteAuthorizationMode::Enforce
+            } else {
+                RemoteAuthorizationMode::Disabled
+            },
+            verifier,
+            authorizer,
+        )
+    }
+
+    /// Configure authentication separately from authorization rollout.
+    ///
+    /// Enabled authentication always requires a verifier. `Audit` and `Enforce`
+    /// additionally require an authorizer. With authentication disabled, only
+    /// `Disabled` authorization and no authorizer are accepted.
+    pub fn new_with_authorization_mode(
+        enabled: bool,
+        mode: RemoteAuthorizationMode,
+        verifier: Option<Arc<dyn RemotePeerVerifier>>,
+        authorizer: Option<Arc<dyn RemoteAuthorizer>>,
+    ) -> Result<Self, RemoteAuthenticationError> {
         if !enabled {
-            if authorizer.is_some() {
+            if mode != RemoteAuthorizationMode::Disabled || authorizer.is_some() {
                 return Err(RemoteAuthenticationError::new(
                     "identity-dependent authorization requires enabled authentication",
                 ));
             }
             return Ok(Self::default());
         }
+        if mode != RemoteAuthorizationMode::Disabled && authorizer.is_none() {
+            return Err(RemoteAuthenticationError::new(
+                "audit/enforce authorization requires an authorization policy",
+            ));
+        }
         Ok(Self {
             required: Some(RequiredAuthentication {
                 verifier: verifier.ok_or_else(|| {
                     RemoteAuthenticationError::new("enabled mode requires a transport verifier")
                 })?,
-                authorizer: authorizer.ok_or_else(|| {
-                    RemoteAuthenticationError::new("enabled mode requires an authorization policy")
-                })?,
+                authorizer,
+                authorization_mode: Arc::new(AtomicU8::new(mode as u8)),
             }),
         })
     }
@@ -181,9 +225,51 @@ impl RemoteAuthentication {
         self.required.is_some()
     }
 
+    /// Current authorization mode. Disabled authentication implies `Disabled`.
+    pub fn authorization_mode(&self) -> RemoteAuthorizationMode {
+        let Some(required) = &self.required else {
+            return RemoteAuthorizationMode::Disabled;
+        };
+        match required.authorization_mode.load(Ordering::Acquire) {
+            0 => RemoteAuthorizationMode::Disabled,
+            1 => RemoteAuthorizationMode::Audit,
+            _ => RemoteAuthorizationMode::Enforce,
+        }
+    }
+
+    /// Change operation enforcement without reconnecting or restarting listeners.
+    ///
+    /// All clones (runtime, registries and transport wrappers) share this mode.
+    /// Changes apply at permission-check boundaries, not retroactively to
+    /// operations already admitted. This never changes authentication or policy.
+    pub fn set_authorization_mode(
+        &self,
+        mode: RemoteAuthorizationMode,
+    ) -> Result<(), RemoteAuthenticationError> {
+        let Some(required) = &self.required else {
+            return if mode == RemoteAuthorizationMode::Disabled {
+                Ok(())
+            } else {
+                Err(RemoteAuthenticationError::new(
+                    "identity-dependent authorization requires enabled authentication",
+                ))
+            };
+        };
+        if mode != RemoteAuthorizationMode::Disabled && required.authorizer.is_none() {
+            return Err(RemoteAuthenticationError::new(
+                "audit/enforce authorization requires an authorization policy",
+            ));
+        }
+        required
+            .authorization_mode
+            .store(mode as u8, Ordering::Release);
+        Ok(())
+    }
+
     /// Verify the connection and authorize an operation.
     ///
-    /// Disabled mode returns no verified identity and does not run a policy.
+    /// Disabled authentication returns no identity. Disabled/audit authorization
+    /// still verifies the connection and rejects missing or invalid evidence.
     pub fn authorize(
         &self,
         session: Option<&RemoteSession>,
@@ -211,13 +297,51 @@ impl RemoteAuthentication {
         peer: &VerifiedPeer,
         permission: RemotePermission<'_>,
     ) -> Result<(), RemoteAuthenticationError> {
-        if let Some(required) = &self.required {
-            if !required.authorizer.allows(peer, &permission) {
-                return Err(RemoteAuthenticationError::new(
-                    "operation is not authorized",
-                ));
-            }
+        let Some(required) = &self.required else {
+            return Ok(());
+        };
+        let mode = self.authorization_mode();
+        if mode == RemoteAuthorizationMode::Disabled {
+            return Ok(());
         }
+        let allowed = required
+            .authorizer
+            .as_ref()
+            .is_some_and(|policy| policy.allows(peer, &permission));
+        let owns_watcher = match &permission {
+            RemotePermission::Watch { watcher, .. } | RemotePermission::Unwatch { watcher, .. } => {
+                watcher.node == *peer.node_id()
+            }
+            _ => true,
+        };
+        let reason = if !owns_watcher {
+            "watcher does not belong to authenticated peer"
+        } else if !allowed {
+            "operation is not authorized"
+        } else {
+            return Ok(());
+        };
+        if mode == RemoteAuthorizationMode::Enforce {
+            return Err(RemoteAuthenticationError::new(reason));
+        }
+        let permission_kind = match permission {
+            RemotePermission::Receive(_) => "receive",
+            RemotePermission::Spawn(_) => "spawn",
+            RemotePermission::Watch { .. } => "watch",
+            RemotePermission::Unwatch { .. } => "unwatch",
+            RemotePermission::Cancel(_) => "cancel",
+            RemotePermission::ConnectPeer { .. } => "connect_peer",
+            RemotePermission::DisconnectPeer(_) => "disconnect_peer",
+            RemotePermission::Reply(_) => "reply",
+        };
+        tracing::warn!(
+            target: "dactor::authorization",
+            peer = %peer.node_id(),
+            permission = permission_kind,
+            reason,
+            mode = "audit",
+            "remote authorization would deny operation"
+        );
         Ok(())
     }
 

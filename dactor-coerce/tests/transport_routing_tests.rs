@@ -47,7 +47,7 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
         dactor::RemoteAuthentication::new(true, Some(Arc::new(Verifier)), Some(Arc::new(Policy)))
             .unwrap();
     let mut runtime = CoerceRuntime::new()
-        .with_remote_authentication(config)
+        .with_remote_authentication(config.clone())
         .unwrap();
     runtime.start_system_actors();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -126,6 +126,33 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
     assert!(runtime
         .try_connect_peer(NodeId("peer".into()), None, Some(&session))
         .is_err());
+    config
+        .set_authorization_mode(dactor::RemoteAuthorizationMode::Audit)
+        .unwrap();
+    let e = make_envelope(
+        SYSTEM_MSG_TYPE_CONNECT_PEER,
+        dactor::proto::encode_connect_peer(&NodeId("audited-peer".into()), None),
+    );
+    assert!(matches!(
+        runtime
+            .route_system_envelope_authenticated(e.clone(), &session)
+            .await
+            .unwrap(),
+        RoutingOutcome::Acknowledged
+    ));
+    runtime
+        .try_connect_peer(NodeId("audited-peer".into()), None, Some(&session))
+        .unwrap();
+    assert!(runtime.is_peer_connected(&NodeId("audited-peer".into())));
+    assert!(runtime.connect_peer(NodeId("legacy".into()), None).is_err());
+    config
+        .set_authorization_mode(dactor::RemoteAuthorizationMode::Enforce)
+        .unwrap();
+    assert!(runtime
+        .route_system_envelope_authenticated(e, &session)
+        .await
+        .is_err());
+    assert!(runtime.is_peer_connected(&NodeId("audited-peer".into())));
     let token = tokio_util::sync::CancellationToken::new();
     runtime.register_cancel("cancel".into(), token.clone());
     assert!(matches!(

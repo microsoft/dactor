@@ -175,8 +175,9 @@ pub use remote::{
     StaticSeeds, WireEnvelope, WireHeaders,
 };
 pub use remote_authentication::{
-    AllowAuthenticatedPeers, RemoteAuthentication, RemoteAuthenticationError, RemoteAuthorizer,
-    RemotePeerVerifier, RemotePermission, RemoteSession, VerifiedPeer,
+    AllowAuthenticatedPeers, RemoteAuthentication, RemoteAuthenticationError,
+    RemoteAuthorizationMode, RemoteAuthorizer, RemotePeerVerifier, RemotePermission, RemoteSession,
+    VerifiedPeer,
 };
 pub use remote_ref::{
     ActorRefEnvelope, ActorRefTypeMismatch, RemoteActorRef, RemoteActorRefBuilder,
