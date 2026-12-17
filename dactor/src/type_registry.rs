@@ -70,8 +70,13 @@ impl TypeRegistry {
     /// Configure authentication for envelope receive helpers before listener startup.
     /// Low-level registry/factory methods remain trusted local APIs, not ingress.
     pub fn with_remote_authentication(mut self, config: crate::RemoteAuthentication) -> Self {
-        self.remote_authentication = config;
+        self.set_remote_authentication(config);
         self
+    }
+
+    /// Configure remote receive and factory admission before listener startup.
+    pub fn set_remote_authentication(&mut self, config: crate::RemoteAuthentication) {
+        self.remote_authentication = config;
     }
 
     /// Authentication configuration used by remote receive helpers.

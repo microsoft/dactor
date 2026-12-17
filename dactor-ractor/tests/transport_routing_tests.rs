@@ -46,9 +46,27 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
     let config =
         dactor::RemoteAuthentication::new(true, Some(Arc::new(Verifier)), Some(Arc::new(Policy)))
             .unwrap();
-    let mut runtime = RactorRuntime::new()
-        .with_remote_authentication(config.clone())
-        .unwrap();
+    struct Factory(Arc<AtomicUsize>);
+    impl dactor::type_registry::ErasedActorFactory for Factory {
+        fn actor_type_name(&self) -> &'static str {
+            "allowed"
+        }
+        fn create_erased(
+            &self,
+            _: &[u8],
+            _: Box<dyn std::any::Any + Send>,
+        ) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(42_u64))
+        }
+    }
+    let deps_calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = RactorRuntime::new();
+    runtime
+        .spawn_manager_mut()
+        .type_registry_mut()
+        .register_actor_factory("allowed", Arc::new(Factory(deps_calls.clone())));
+    let mut runtime = runtime.with_remote_authentication(config.clone()).unwrap();
     runtime.start_system_actors().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
@@ -63,6 +81,21 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
         name: "actor".into(),
         request_id: "request".into(),
     };
+    let denied = dactor::RemoteSession::new(Arc::new(NodeId("untrusted".into())));
+    let invalid = dactor::RemoteSession::new(Arc::new(()));
+    let registry = runtime.spawn_manager().type_registry();
+    for session in [None, Some(&denied), Some(&invalid)] {
+        assert!(registry.create_remote_actor(&request, session).is_err());
+        assert!(registry
+            .create_remote_actor_with_deps(&request, Box::new(()), session)
+            .is_err());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 0);
+    assert!(registry
+        .create_remote_actor_with_deps(&request, Box::new(()), Some(&session))
+        .is_ok());
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 1);
     assert!(runtime.handle_spawn_request(&request).is_err());
     assert!(runtime
         .handle_spawn_request_with_session(&request, Some(&session))
@@ -129,6 +162,18 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
     config
         .set_authorization_mode(dactor::RemoteAuthorizationMode::Audit)
         .unwrap();
+    let deps_request = SpawnRequest {
+        type_name: "allowed".into(),
+        args_bytes: vec![],
+        name: "actor".into(),
+        request_id: "audited-spawn".into(),
+    };
+    assert!(runtime
+        .spawn_manager()
+        .type_registry()
+        .create_remote_actor_with_deps(&deps_request, Box::new(()), Some(&denied))
+        .is_ok());
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 2);
     let e = make_envelope(
         SYSTEM_MSG_TYPE_CONNECT_PEER,
         dactor::proto::encode_connect_peer(&NodeId("audited-peer".into()), None),
@@ -148,6 +193,12 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
     config
         .set_authorization_mode(dactor::RemoteAuthorizationMode::Enforce)
         .unwrap();
+    assert!(runtime
+        .spawn_manager()
+        .type_registry()
+        .create_remote_actor_with_deps(&deps_request, Box::new(()), Some(&denied))
+        .is_err());
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 2);
     assert!(runtime
         .route_system_envelope_authenticated(e, &session)
         .await

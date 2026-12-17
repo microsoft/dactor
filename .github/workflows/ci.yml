@@ -35,6 +35,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Check workspace
         run: cargo check --workspace --all-targets --all-features --locked
+      - name: Verify core package
+        run: cargo package -p dactor --locked
 
   clippy:
     name: Clippy

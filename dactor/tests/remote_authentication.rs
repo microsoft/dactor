@@ -4,6 +4,33 @@ use std::sync::{Arc, Mutex};
 use dactor::system_actors::*;
 use dactor::system_router::authorize_system_envelope;
 use dactor::*;
+use tracing::{span, Event, Metadata, Subscriber};
+
+struct Capture(Arc<Mutex<Vec<String>>>);
+impl Subscriber for Capture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target() == "dactor::authorization"
+    }
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+    fn event(&self, event: &Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                write!(&mut self.0, "{}={value:?};", field.name()).unwrap();
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
 
 // Test-only identity evidence. Production evidence is exercised by the mTLS test.
 struct TestVerifier;
@@ -163,38 +190,6 @@ fn authorization_modes_never_disable_authentication_or_accept_missing_policy() {
 
 #[test]
 fn live_authorization_rollout_is_shared_with_existing_registry_and_audits_denials() {
-    use tracing::{span, Event, Metadata, Subscriber};
-
-    struct Capture(Arc<Mutex<Vec<String>>>);
-    impl Subscriber for Capture {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.target() == "dactor::authorization"
-        }
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            span::Id::from_u64(1)
-        }
-        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-        fn enter(&self, _: &span::Id) {}
-        fn exit(&self, _: &span::Id) {}
-        fn event(&self, event: &Event<'_>) {
-            struct Fields(String);
-            impl tracing::field::Visit for Fields {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    use std::fmt::Write;
-                    write!(&mut self.0, "{}={value:?};", field.name()).unwrap();
-                }
-            }
-            let mut fields = Fields(String::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
-
     let evaluated = Arc::new(AtomicUsize::new(0));
     let decoded = Arc::new(AtomicUsize::new(0));
     let authentication = RemoteAuthentication::new_with_authorization_mode(
@@ -252,54 +247,162 @@ fn watcher_ownership_and_system_permissions_follow_authorization_mode() {
         node: NodeId("local".into()),
         local: 1,
     };
-    let watcher = ActorId {
-        node: NodeId("spoofed".into()),
-        local: 2,
-    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Capture(events.clone()), || {
+        for mode in [
+            RemoteAuthorizationMode::Disabled,
+            RemoteAuthorizationMode::Audit,
+            RemoteAuthorizationMode::Enforce,
+        ] {
+            config.set_authorization_mode(mode).unwrap();
+            for watcher_node in ["trusted", "spoofed"] {
+                let watcher = ActorId {
+                    node: NodeId(watcher_node.into()),
+                    local: 2,
+                };
+                let accepted =
+                    mode != RemoteAuthorizationMode::Enforce || watcher_node == "trusted";
+                for unwatch in [false, true] {
+                    assert_eq!(
+                        system_router::authorize_watch(
+                            &config,
+                            Some(&session),
+                            &target,
+                            &watcher,
+                            unwatch
+                        )
+                        .is_ok(),
+                        accepted
+                    );
+                    let (kind, body) = if unwatch {
+                        (
+                            SYSTEM_MSG_TYPE_UNWATCH,
+                            proto::encode_unwatch_request(UnwatchRequest {
+                                target: target.clone(),
+                                watcher: watcher.clone(),
+                            }),
+                        )
+                    } else {
+                        (
+                            SYSTEM_MSG_TYPE_WATCH,
+                            proto::encode_watch_request(WatchRequest {
+                                target: target.clone(),
+                                watcher: watcher.clone(),
+                            }),
+                        )
+                    };
+                    assert_eq!(
+                        authorize_system_envelope(&config, &envelope(kind, body), Some(&session))
+                            .is_ok(),
+                        accepted
+                    );
+                }
+            }
+            let e = envelope(
+                SYSTEM_MSG_TYPE_CONNECT_PEER,
+                proto::encode_connect_peer(&NodeId("other".into()), Some("endpoint")),
+            );
+            assert_eq!(
+                authorize_system_envelope(&config, &e, Some(&session)).is_ok(),
+                mode != RemoteAuthorizationMode::Enforce
+            );
+        }
+    });
+    let events = events.lock().unwrap();
+    for permission in ["watch", "unwatch"] {
+        let denials: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains(&format!("permission=\"{permission}\"")))
+            .collect();
+        assert_eq!(denials.len(), 2);
+        for event in denials {
+            assert!(event.contains("peer=Node(trusted)"));
+            assert!(event.contains("mode=\"audit\""));
+            assert!(event.contains("watcher does not belong to authenticated peer"));
+        }
+    }
+}
+
+struct ReplyPolicy {
+    allow_reply: bool,
+}
+impl RemoteAuthorizer for ReplyPolicy {
+    fn allows(&self, _: &VerifiedPeer, permission: &RemotePermission<'_>) -> bool {
+        match permission {
+            RemotePermission::Receive(_) => true,
+            RemotePermission::Reply(_) => self.allow_reply,
+            _ => false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn authenticated_rpc_requires_request_id_before_transport_dispatch() {
+    use transport::{Transport, TransportError};
+    struct CountRequests(Arc<AtomicUsize>);
+    #[async_trait]
+    impl Transport for CountRequests {
+        async fn send(&self, _: &NodeId, _: WireEnvelope) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn send_request(
+            &self,
+            _: &NodeId,
+            e: WireEnvelope,
+        ) -> Result<WireEnvelope, TransportError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(e)
+        }
+        async fn send_request_authenticated(
+            &self,
+            _: &NodeId,
+            e: WireEnvelope,
+        ) -> Result<(WireEnvelope, RemoteSession), TransportError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok((e, RemoteSession::new(Arc::new(NodeId("trusted".into())))))
+        }
+        async fn is_reachable(&self, _: &NodeId) -> bool {
+            true
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = Arc::new(CountRequests(calls.clone()));
+    let config = config();
+    let transport = AuthenticatedTransport::new(inner.clone(), config.clone());
+    let target = NodeId("trusted".into());
+    let mut request = envelope("app", vec![]);
+    request.request_id = None;
     for mode in [
         RemoteAuthorizationMode::Disabled,
         RemoteAuthorizationMode::Audit,
         RemoteAuthorizationMode::Enforce,
     ] {
         config.set_authorization_mode(mode).unwrap();
-        let accepted = mode != RemoteAuthorizationMode::Enforce;
-        for unwatch in [false, true] {
-            assert_eq!(
-                system_router::authorize_watch(&config, Some(&session), &target, &watcher, unwatch)
-                    .is_ok(),
-                accepted
-            );
-            let (kind, body) = if unwatch {
-                (
-                    SYSTEM_MSG_TYPE_UNWATCH,
-                    proto::encode_unwatch_request(UnwatchRequest {
-                        target: target.clone(),
-                        watcher: watcher.clone(),
-                    }),
-                )
-            } else {
-                (
-                    SYSTEM_MSG_TYPE_WATCH,
-                    proto::encode_watch_request(WatchRequest {
-                        target: target.clone(),
-                        watcher: watcher.clone(),
-                    }),
-                )
-            };
-            assert_eq!(
-                authorize_system_envelope(&config, &envelope(kind, body), Some(&session)).is_ok(),
-                accepted
-            );
-        }
-        let e = envelope(
-            SYSTEM_MSG_TYPE_CONNECT_PEER,
-            proto::encode_connect_peer(&NodeId("other".into()), Some("endpoint")),
-        );
-        assert_eq!(
-            authorize_system_envelope(&config, &e, Some(&session)).is_ok(),
-            accepted
-        );
+        assert!(transport
+            .send_request(&target, request.clone())
+            .await
+            .is_err());
+        assert!(transport
+            .send_request_authenticated(&target, request.clone())
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
+    let legacy = AuthenticatedTransport::new(inner, RemoteAuthentication::default());
+    assert!(legacy
+        .send_request(&target, request.clone())
+        .await
+        .unwrap()
+        .request_id
+        .is_none());
+    assert!(legacy
+        .send_request_authenticated(&target, request)
+        .await
+        .unwrap()
+        .0
+        .request_id
+        .is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -424,34 +527,48 @@ impl Handler<Query> for RpcActor {
 async fn denied_rpc_reply_never_reaches_application_reply_codec() {
     use std::any::TypeId;
     let decoded = Arc::new(AtomicUsize::new(0));
-    let calls = decoded.clone();
-    let transport = Arc::new(AuthenticatedTransport::new(
-        Arc::new(ReplyTransport {
-            identity: "untrusted",
-            wrong_id: false,
-        }),
-        config(),
-    ));
-    let actor = RemoteActorRefBuilder::<RpcActor>::new(
-        ActorId {
-            node: NodeId("trusted".into()),
-            local: 1,
-        },
-        "actor",
-        transport,
-    )
-    .register_ask_with(
-        TypeId::of::<Query>(),
-        "query",
-        |_| Ok(vec![]),
-        move |_| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(42_u64))
-        },
-    )
-    .build();
-    assert!(actor.ask(Query, None).unwrap().await.is_err());
-    assert_eq!(decoded.load(Ordering::Relaxed), 0);
+    for allow_reply in [false, true] {
+        let calls = decoded.clone();
+        let authentication = RemoteAuthentication::new(
+            true,
+            Some(Arc::new(TestVerifier)),
+            Some(Arc::new(ReplyPolicy { allow_reply })),
+        )
+        .unwrap();
+        let transport = Arc::new(AuthenticatedTransport::new(
+            Arc::new(ReplyTransport {
+                identity: "trusted",
+                wrong_id: false,
+            }),
+            authentication,
+        ));
+        let actor = RemoteActorRefBuilder::<RpcActor>::new(
+            ActorId {
+                node: NodeId("trusted".into()),
+                local: 1,
+            },
+            "actor",
+            transport,
+        )
+        .register_ask_with(
+            TypeId::of::<Query>(),
+            "query",
+            |_| Ok(vec![]),
+            move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(42_u64))
+            },
+        )
+        .build();
+        let result = actor.ask(Query, None).unwrap().await;
+        if allow_reply {
+            assert_eq!(result.unwrap(), 42);
+            assert_eq!(decoded.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(decoded.load(Ordering::Relaxed), 0);
+        }
+    }
 }
 
 #[test]
@@ -641,7 +758,7 @@ async fn live_reply_authorization_modes_preserve_identity_and_request_correlatio
     let authentication = RemoteAuthentication::new(
         true,
         Some(Arc::new(TestVerifier)),
-        Some(Arc::new(DenyAll(Arc::new(AtomicUsize::new(0))))),
+        Some(Arc::new(ReplyPolicy { allow_reply: false })),
     )
     .unwrap();
     let transport = AuthenticatedTransport::new(

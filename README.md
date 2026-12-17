@@ -188,7 +188,7 @@ cargo test -p dactor-ractor --test e2e_tests --features test-harness
 ## Documentation
 
 Remote authentication is optional and disabled by default. See
-[Remote authentication](docs/remote-authentication.md) for transport identity,
+[Remote authentication](dactor/docs/remote-authentication.md) for transport identity,
 authorization configuration, and enabled-mode RPC migration requirements.
 
 - 📖 [Usage Guide](docs/usage-guide.md) — comprehensive tutorial

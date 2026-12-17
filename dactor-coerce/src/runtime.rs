@@ -954,6 +954,9 @@ impl CoerceRuntime {
                 "configure remote authentication before starting system actors",
             ));
         }
+        self.spawn_manager
+            .type_registry_mut()
+            .set_remote_authentication(config.clone());
         self.remote_authentication = config;
         Ok(self)
     }

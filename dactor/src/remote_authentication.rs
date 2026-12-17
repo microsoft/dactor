@@ -1,4 +1,4 @@
-#![doc = include_str!("../../docs/remote-authentication.md")]
+#![doc = include_str!("../docs/remote-authentication.md")]
 
 use std::any::Any;
 use std::sync::atomic::{AtomicU8, Ordering};

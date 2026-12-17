@@ -115,6 +115,7 @@ pub trait Transport: Send + Sync + 'static {
 /// A denial is a real `TransportError`, never an error body masquerading as a
 /// successful application reply. Fire-and-forget send still relies on the
 /// transport's authenticated connection and the receiver's ingress policy.
+/// Authentication-enabled requests require an ID before transport dispatch.
 pub struct AuthenticatedTransport {
     transport: Arc<dyn Transport>,
     authentication: crate::RemoteAuthentication,
@@ -159,6 +160,11 @@ impl Transport for AuthenticatedTransport {
         envelope: WireEnvelope,
     ) -> Result<(WireEnvelope, crate::RemoteSession), TransportError> {
         let request_id = envelope.request_id;
+        if self.authentication.enabled() && request_id.is_none() {
+            return Err(TransportError::new(
+                "authenticated requests require a request ID",
+            ));
+        }
         let (reply, session) = self
             .transport
             .send_request_authenticated(target_node, envelope)
