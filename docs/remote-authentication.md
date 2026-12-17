@@ -132,6 +132,100 @@ IDs. The verifier/policy are trusted application code. dactor cannot prove that 
 consumer-supplied verifier is correct. No shared secret, custom handshake,
 additional encryption, per-payload signature, or decryption pass is introduced.
 
+## Threat model: compromised network or node
+
+The protections below assume:
+
+- Every remote request, reply and management path uses correctly configured
+  modern mTLS, with certificate validation in both directions, expected
+  server/peer identity checks, and no plaintext or anonymous fallback. The
+  verifier maps the actual connection's validated certificate to the right
+  node. Nodes have distinct credentials; private keys, CA signing keys and
+  certificate issuance remain trusted unless noted below.
+- Authentication is enabled and authorization is **Enforce on every healthy
+  receiver**, with deny-by-default, per-node/per-operation rules and appropriate
+  actor, request-ownership and topology restrictions. `AllowAuthenticatedPeers`
+  is not least-privilege containment. Audit only reports permission violations;
+  it does not provide the authorization protections described here.
+- Healthy receivers, their policy/configuration, trust roots and identity
+  mapping remain trusted. The transport supplies connection-bound session
+  evidence, uses the guarded entry points and propagates denials as real errors.
+  Installing this library alone does not establish these deployment properties.
+
+### 1. The network is compromised, but node credentials are not
+
+An attacker who can observe, redirect or inject network traffic cannot read or
+successfully alter mTLS-protected application payloads, impersonate a verified
+node without its credentials, or manufacture a successful RPC reply from a
+different peer. Correct expected-identity checks make DNS/routing redirection
+insufficient to substitute an attacker's endpoint. Sender-supplied node labels
+and headers cannot create a `VerifiedPeer`. Enforced authorization additionally
+limits operations for any identity that is legitimately admitted; TLS identity
+by itself is not a grant of management rights.
+
+This does **not** prevent the attacker from dropping/delaying packets, resetting
+connections, partitioning the cluster or denying network availability. Traffic
+endpoints, sizes and timing may remain visible. mTLS also does not protect
+plaintext in application memory, logs or storage, or traffic outside its
+protected hops. TLS-terminating proxies are trusted endpoints; per-hop mTLS is
+not end-to-end protection beyond those termination points.
+
+TLS record protection is not application-level exactly-once execution: retries
+or resubmitted requests can still duplicate effects. Do not enable replayable
+TLS 1.3 early data (0-RTT) for non-idempotent RPCs without appropriate replay
+defenses. Application idempotency/deduplication is separate from authentication,
+authorization and reply request-ID correlation.
+
+### 2. One node is fully compromised
+
+Assume the attacker controls node A's process/host and can use A's private key
+and sessions, but not other nodes' keys, the CA or healthy receivers' policy.
+mTLS still identifies the attacker as **A**; it cannot tell that A is now
+malicious. Distinct, narrowly scoped identities and enforced authorization on
+healthy nodes contain the attack to A's granted remote permissions.
+
+For example, if A may invoke one application message on B but cannot spawn
+actors, cancel other owners' requests, or change topology, B rejects those
+management operations before protected effects even though A has a valid
+certificate. In Enforce, A also cannot claim another node's watcher identity.
+Without another identity's credentials or a broken mapping, A cannot
+authenticate as that other node. Unrelated mTLS connections between healthy
+nodes remain protected; A can still disrupt them if it also controls their
+network path.
+
+Containment has important limits:
+
+- Nothing here protects A from code already running inside A. It can read local
+  plaintext/secrets, modify local state, use trusted local manager APIs or change
+  its own enforcement mode. Healthy receivers must enforce their own policy;
+  they cannot rely on checks performed by the sender.
+- A can abuse every permission it retains, read/exfiltrate data returned by
+  allowed APIs, and send validly authenticated but false replies for actors it
+  hosts. Expected-peer/request-ID checks establish origin/correlation, not
+  truthful results or Byzantine fault tolerance.
+- Permission checks do not replace application-level tenant/object/business
+  authorization. Allowed messages still need safe codecs, input validation,
+  decode limits, quotas and rate limits. Remote authorization does not itself
+  impose resource quotas; an allowed operation or a compromised node's
+  disappearance can still harm availability.
+- Authentication identifies the immediate transport peer, not an original end
+  user or the initiator behind another actor hop. Do not trust forwarded
+  identity/context claims without separate validation and delegation rules, or
+  let a more privileged intermediary become a confused deputy.
+- Shared node credentials, an overbroad certificate-to-node mapping, compromise
+  of the CA/admin configuration, or granting A administrator/all-peer rights
+  can expand the blast radius beyond one node.
+
+For incident response, deny A's identity/permissions on healthy receivers,
+isolate it, revoke/rotate its credentials and other exposed secrets, and
+terminate its existing sessions before restoring it from a trusted state.
+Changing certificate files or revoking a certificate alone may not invalidate
+already-established TLS sessions. Applications/transport integrations own
+revocation distribution, policy updates and connection termination; dactor does
+not perform them automatically. Mode/policy changes do not undo previously
+admitted work or data already disclosed. Switching to Audit is a
+rollout/diagnostic option, not containment of an actively compromised peer.
+
 ## Ingress and authorization
 
 Use `route_system_envelope_authenticated(envelope, &session)` for system
