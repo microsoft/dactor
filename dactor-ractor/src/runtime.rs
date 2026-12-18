@@ -878,6 +878,7 @@ impl Default for SpawnOptions {
 ///
 /// System actors are accessible via `system_actor_refs()` for transport routing.
 pub struct RactorRuntime {
+    remote_authentication: dactor::RemoteAuthentication,
     node_id: NodeId,
     next_local: Arc<AtomicU64>,
     cluster_events: RactorClusterEvents,
@@ -983,6 +984,7 @@ impl RactorRuntime {
 
     fn create(node_id: NodeId) -> Self {
         Self {
+            remote_authentication: dactor::RemoteAuthentication::default(),
             node_id,
             next_local: Arc::new(AtomicU64::new(1)),
             cluster_events: RactorClusterEvents::new(),
@@ -1002,6 +1004,29 @@ impl RactorRuntime {
 
     /// The adapter name for this runtime, used in version handshakes.
     pub const ADAPTER_NAME: &'static str = "ractor";
+
+    /// Configure remote ingress before starting system actors/listeners.
+    /// Local manager references are trusted capabilities, not network entry points.
+    pub fn with_remote_authentication(
+        mut self,
+        config: dactor::RemoteAuthentication,
+    ) -> Result<Self, dactor::RemoteAuthenticationError> {
+        if self.system_actors.is_some() {
+            return Err(dactor::RemoteAuthenticationError::new(
+                "configure remote authentication before starting system actors",
+            ));
+        }
+        self.spawn_manager
+            .type_registry_mut()
+            .set_remote_authentication(config.clone());
+        self.remote_authentication = config;
+        Ok(self)
+    }
+
+    /// Configure an application receive registry with this runtime's ingress policy.
+    pub fn remote_registry(&self, registry: TypeRegistry) -> TypeRegistry {
+        registry.with_remote_authentication(self.remote_authentication.clone())
+    }
 
     /// Set the application version for this node.
     ///
@@ -1395,6 +1420,21 @@ impl RactorRuntime {
         &mut self,
         request: &SpawnRequest,
     ) -> Result<(ActorId, Box<dyn std::any::Any + Send>), SpawnResponse> {
+        self.handle_spawn_request_with_session(request, None)
+    }
+
+    /// Session-aware synchronous spawn admission, before factory execution.
+    pub fn handle_spawn_request_with_session(
+        &mut self,
+        request: &SpawnRequest,
+        session: Option<&dactor::RemoteSession>,
+    ) -> Result<(ActorId, Box<dyn std::any::Any + Send>), SpawnResponse> {
+        self.remote_authentication
+            .authorize(session, dactor::RemotePermission::Spawn(request))
+            .map_err(|e| SpawnResponse::Failure {
+                request_id: request.request_id.clone(),
+                error: e.to_string(),
+            })?;
         match self.spawn_manager.create_actor(request) {
             Ok(actor) => {
                 let local = self.next_local.fetch_add(1, Ordering::SeqCst);
@@ -1428,13 +1468,57 @@ impl RactorRuntime {
 
     /// Register a remote watch: a remote watcher wants to know when a local
     /// actor terminates.
-    pub fn remote_watch(&mut self, target: ActorId, watcher: ActorId) {
+    pub fn remote_watch(
+        &mut self,
+        target: ActorId,
+        watcher: ActorId,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        self.try_remote_watch(target, watcher, None)
+    }
+
+    /// Session-aware watch admission.
+    pub fn try_remote_watch(
+        &mut self,
+        target: ActorId,
+        watcher: ActorId,
+        session: Option<&dactor::RemoteSession>,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        dactor::system_router::authorize_watch(
+            &self.remote_authentication,
+            session,
+            &target,
+            &watcher,
+            false,
+        )?;
         self.watch_manager.watch(target, watcher);
+        Ok(())
     }
 
     /// Remove a remote watch subscription.
-    pub fn remote_unwatch(&mut self, target: &ActorId, watcher: &ActorId) {
+    pub fn remote_unwatch(
+        &mut self,
+        target: &ActorId,
+        watcher: &ActorId,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        self.try_remote_unwatch(target, watcher, None)
+    }
+
+    /// Session-aware unwatch admission.
+    pub fn try_remote_unwatch(
+        &mut self,
+        target: &ActorId,
+        watcher: &ActorId,
+        session: Option<&dactor::RemoteSession>,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        dactor::system_router::authorize_watch(
+            &self.remote_authentication,
+            session,
+            target,
+            watcher,
+            true,
+        )?;
         self.watch_manager.unwatch(target, watcher);
+        Ok(())
     }
 
     /// Called when a local actor terminates. Returns notifications for all
@@ -1467,7 +1551,21 @@ impl RactorRuntime {
 
     /// Process a remote cancellation request.
     pub fn cancel_request(&mut self, request_id: &str) -> CancelResponse {
-        self.cancel_manager.cancel(request_id)
+        self.cancel_request_with_session(request_id, None)
+            .unwrap_or_else(|e| CancelResponse::NotFound {
+                reason: e.to_string(),
+            })
+    }
+
+    /// Session-aware cancellation admission before manager mutation.
+    pub fn cancel_request_with_session(
+        &mut self,
+        request_id: &str,
+        session: Option<&dactor::RemoteSession>,
+    ) -> Result<CancelResponse, dactor::RemoteAuthenticationError> {
+        self.remote_authentication
+            .authorize(session, dactor::RemotePermission::Cancel(request_id))?;
+        Ok(self.cancel_manager.cancel(request_id))
     }
 
     /// Clean up a cancellation token after its request completes normally.
@@ -1504,7 +1602,28 @@ impl RactorRuntime {
     /// If the peer already exists, updates its status to `Connected` and
     /// preserves the existing address when `address` is `None`.
     /// Emits a `ClusterEvent::NodeJoined` if the peer was not previously connected.
-    pub fn connect_peer(&mut self, peer_id: NodeId, address: Option<String>) {
+    pub fn connect_peer(
+        &mut self,
+        peer_id: NodeId,
+        address: Option<String>,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        self.try_connect_peer(peer_id, address, None)
+    }
+
+    /// Session-aware topology admission.
+    pub fn try_connect_peer(
+        &mut self,
+        peer_id: NodeId,
+        address: Option<String>,
+        session: Option<&dactor::RemoteSession>,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        self.remote_authentication.authorize(
+            session,
+            dactor::RemotePermission::ConnectPeer {
+                node: &peer_id,
+                address: address.as_deref(),
+            },
+        )?;
         let was_connected = self.node_directory.is_connected(&peer_id);
         if let Some(existing) = self.node_directory.get_peer(&peer_id) {
             // Preserve existing address if new address is None
@@ -1521,12 +1640,27 @@ impl RactorRuntime {
             self.cluster_events
                 .emit(dactor::ClusterEvent::NodeJoined(peer_id));
         }
+        Ok(())
     }
 
     /// Mark a peer as disconnected.
     ///
     /// Emits a `ClusterEvent::NodeLeft` if the peer was previously connected.
-    pub fn disconnect_peer(&mut self, peer_id: &NodeId) {
+    pub fn disconnect_peer(
+        &mut self,
+        peer_id: &NodeId,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        self.try_disconnect_peer(peer_id, None)
+    }
+
+    /// Session-aware disconnect admission.
+    pub fn try_disconnect_peer(
+        &mut self,
+        peer_id: &NodeId,
+        session: Option<&dactor::RemoteSession>,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        self.remote_authentication
+            .authorize(session, dactor::RemotePermission::DisconnectPeer(peer_id))?;
         let was_connected = self.node_directory.is_connected(peer_id);
         self.node_directory
             .set_status(peer_id, PeerStatus::Disconnected);
@@ -1534,6 +1668,7 @@ impl RactorRuntime {
             self.cluster_events
                 .emit(dactor::ClusterEvent::NodeLeft(peer_id.clone()));
         }
+        Ok(())
     }
 
     /// Check if a peer node is connected.
@@ -1637,6 +1772,33 @@ impl Default for RactorRuntime {
 #[async_trait::async_trait]
 impl dactor::system_router::SystemMessageRouter for RactorRuntime {
     async fn route_system_envelope(
+        &self,
+        envelope: dactor::remote::WireEnvelope,
+    ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
+        dactor::system_router::authorize_system_envelope(
+            &self.remote_authentication,
+            &envelope,
+            None,
+        )?;
+        self.route_admitted_system_envelope(envelope).await
+    }
+
+    async fn route_system_envelope_authenticated(
+        &self,
+        envelope: dactor::remote::WireEnvelope,
+        session: &dactor::RemoteSession,
+    ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
+        dactor::system_router::authorize_system_envelope(
+            &self.remote_authentication,
+            &envelope,
+            Some(session),
+        )?;
+        self.route_admitted_system_envelope(envelope).await
+    }
+}
+
+impl RactorRuntime {
+    async fn route_admitted_system_envelope(
         &self,
         envelope: dactor::remote::WireEnvelope,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {

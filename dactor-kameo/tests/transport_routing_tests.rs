@@ -11,6 +11,235 @@ use dactor::system_router::{RoutingOutcome, SystemMessageRouter};
 
 use dactor_kameo::KameoRuntime;
 
+#[tokio::test]
+async fn required_authentication_gates_native_and_legacy_ingress() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Verifier;
+    impl dactor::RemotePeerVerifier for Verifier {
+        fn verify(
+            &self,
+            s: &dactor::RemoteSession,
+        ) -> Result<NodeId, dactor::RemoteAuthenticationError> {
+            s.evidence::<NodeId>()
+                .cloned()
+                .ok_or_else(|| dactor::RemoteAuthenticationError::new("invalid test evidence"))
+        }
+    }
+    struct Policy;
+    impl dactor::RemoteAuthorizer for Policy {
+        fn allows(
+            &self,
+            p: &dactor::VerifiedPeer,
+            permission: &dactor::RemotePermission<'_>,
+        ) -> bool {
+            p.node_id().0 == "trusted"
+                && match permission {
+                    dactor::RemotePermission::Spawn(r) => r.type_name == "allowed",
+                    dactor::RemotePermission::ConnectPeer { .. } => false,
+                    _ => true,
+                }
+        }
+    }
+    let config =
+        dactor::RemoteAuthentication::new(true, Some(Arc::new(Verifier)), Some(Arc::new(Policy)))
+            .unwrap();
+    struct Factory(Arc<AtomicUsize>);
+    impl dactor::type_registry::ErasedActorFactory for Factory {
+        fn actor_type_name(&self) -> &'static str {
+            "allowed"
+        }
+        fn create_erased(
+            &self,
+            _: &[u8],
+            _: Box<dyn std::any::Any + Send>,
+        ) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(42_u64))
+        }
+    }
+    let deps_calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = KameoRuntime::new();
+    runtime
+        .spawn_manager_mut()
+        .type_registry_mut()
+        .register_actor_factory("allowed", Arc::new(Factory(deps_calls.clone())));
+    let mut runtime = runtime.with_remote_authentication(config.clone()).unwrap();
+    runtime.start_system_actors();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let called = calls.clone();
+    runtime.register_factory("allowed", move |_| {
+        called.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(42_u64))
+    });
+    let called = calls.clone();
+    runtime
+        .system_actor_refs()
+        .unwrap()
+        .spawn_manager()
+        .ask(dactor_kameo::system_actors::RegisterFactory {
+            type_name: "allowed".into(),
+            factory: Box::new(move |_| {
+                called.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(42_u64))
+            }),
+        })
+        .await
+        .unwrap();
+    let session = dactor::RemoteSession::new(Arc::new(NodeId("trusted".into())));
+    let mut request = SpawnRequest {
+        type_name: "allowed".into(),
+        args_bytes: vec![],
+        name: "actor".into(),
+        request_id: "request".into(),
+    };
+    let denied = dactor::RemoteSession::new(Arc::new(NodeId("untrusted".into())));
+    let invalid = dactor::RemoteSession::new(Arc::new(()));
+    let registry = runtime.spawn_manager().type_registry();
+    for session in [None, Some(&denied), Some(&invalid)] {
+        assert!(registry.create_remote_actor(&request, session).is_err());
+        assert!(registry
+            .create_remote_actor_with_deps(&request, Box::new(()), session)
+            .is_err());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 0);
+    assert!(registry
+        .create_remote_actor_with_deps(&request, Box::new(()), Some(&session))
+        .is_ok());
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 1);
+    assert!(runtime.handle_spawn_request(&request).is_err());
+    assert!(runtime
+        .handle_spawn_request_with_session(&request, Some(&session))
+        .is_ok());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let e = make_envelope(
+        SYSTEM_MSG_TYPE_SPAWN,
+        dactor::proto::encode_spawn_request(request.clone()),
+    );
+    assert!(runtime.route_system_envelope(e.clone()).await.is_err());
+    let invalid = dactor::RemoteSession::new(Arc::new(()));
+    assert!(runtime
+        .route_system_envelope_authenticated(e.clone(), &invalid)
+        .await
+        .is_err());
+    let outcome = runtime
+        .route_system_envelope_authenticated(e, &session)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, RoutingOutcome::SpawnCompleted { .. }));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    request.type_name = "denied".into();
+    let e = make_envelope(
+        SYSTEM_MSG_TYPE_SPAWN,
+        dactor::proto::encode_spawn_request(request),
+    );
+    assert!(runtime
+        .route_system_envelope_authenticated(e, &session)
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let e = make_envelope(
+        SYSTEM_MSG_TYPE_CONNECT_PEER,
+        dactor::proto::encode_connect_peer(&NodeId("peer".into()), None),
+    );
+    assert!(runtime
+        .route_system_envelope_authenticated(e, &session)
+        .await
+        .is_err());
+    assert!(!runtime.is_peer_connected(&NodeId("peer".into())));
+    let target = ActorId {
+        node: NodeId("local".into()),
+        local: 1,
+    };
+    let watcher = ActorId {
+        node: NodeId("spoofed".into()),
+        local: 2,
+    };
+    assert!(runtime
+        .remote_watch(target.clone(), watcher.clone())
+        .is_err());
+    assert!(runtime.remote_unwatch(&target, &watcher).is_err());
+    assert!(runtime.connect_peer(NodeId("peer".into()), None).is_err());
+    assert!(runtime.disconnect_peer(&NodeId("peer".into())).is_err());
+    assert!(runtime
+        .try_remote_watch(target.clone(), watcher.clone(), Some(&session))
+        .is_err());
+    assert!(runtime
+        .try_remote_unwatch(&target, &watcher, Some(&session))
+        .is_err());
+    assert!(runtime
+        .try_connect_peer(NodeId("peer".into()), None, Some(&session))
+        .is_err());
+    config
+        .set_authorization_mode(dactor::RemoteAuthorizationMode::Audit)
+        .unwrap();
+    let deps_request = SpawnRequest {
+        type_name: "allowed".into(),
+        args_bytes: vec![],
+        name: "actor".into(),
+        request_id: "audited-spawn".into(),
+    };
+    assert!(runtime
+        .spawn_manager()
+        .type_registry()
+        .create_remote_actor_with_deps(&deps_request, Box::new(()), Some(&denied))
+        .is_ok());
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 2);
+    let e = make_envelope(
+        SYSTEM_MSG_TYPE_CONNECT_PEER,
+        dactor::proto::encode_connect_peer(&NodeId("audited-peer".into()), None),
+    );
+    assert!(matches!(
+        runtime
+            .route_system_envelope_authenticated(e.clone(), &session)
+            .await
+            .unwrap(),
+        RoutingOutcome::Acknowledged
+    ));
+    runtime
+        .try_connect_peer(NodeId("audited-peer".into()), None, Some(&session))
+        .unwrap();
+    assert!(runtime.is_peer_connected(&NodeId("audited-peer".into())));
+    assert!(runtime.connect_peer(NodeId("legacy".into()), None).is_err());
+    config
+        .set_authorization_mode(dactor::RemoteAuthorizationMode::Enforce)
+        .unwrap();
+    assert!(runtime
+        .spawn_manager()
+        .type_registry()
+        .create_remote_actor_with_deps(&deps_request, Box::new(()), Some(&denied))
+        .is_err());
+    assert_eq!(deps_calls.load(Ordering::Relaxed), 2);
+    assert!(runtime
+        .route_system_envelope_authenticated(e, &session)
+        .await
+        .is_err());
+    assert!(runtime.is_peer_connected(&NodeId("audited-peer".into())));
+    let token = tokio_util::sync::CancellationToken::new();
+    runtime.register_cancel("cancel".into(), token.clone());
+    assert!(matches!(
+        runtime.cancel_request("cancel"),
+        CancelResponse::NotFound { .. }
+    ));
+    assert!(!token.is_cancelled());
+    assert!(runtime
+        .cancel_request_with_session("cancel", Some(&session))
+        .is_ok());
+    assert!(token.is_cancelled());
+    let mut legacy = KameoRuntime::new();
+    legacy
+        .remote_watch(target.clone(), watcher.clone())
+        .unwrap();
+    legacy.remote_unwatch(&target, &watcher).unwrap();
+    legacy.connect_peer(NodeId("peer".into()), None).unwrap();
+    assert!(legacy.is_peer_connected(&NodeId("peer".into())));
+    legacy.disconnect_peer(&NodeId("peer".into())).unwrap();
+    assert!(!legacy.is_peer_connected(&NodeId("peer".into())));
+}
+
 fn make_envelope(message_type: &str, body: Vec<u8>) -> WireEnvelope {
     WireEnvelope {
         target: ActorId {

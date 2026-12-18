@@ -40,6 +40,8 @@ test-support = ["tokio/test-util"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [build-dependencies]
 prost-build = "0.14.4"

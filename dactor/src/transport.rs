@@ -91,8 +91,104 @@ pub trait Transport: Send + Sync + 'static {
         envelope: WireEnvelope,
     ) -> Result<WireEnvelope, TransportError>;
 
+    /// Return reply evidence from the actual connection delivering the reply.
+    ///
+    /// Override in authenticated transports. The default fails closed and does
+    /// not call the legacy request path. Evidence must not come from the envelope.
+    async fn send_request_authenticated(
+        &self,
+        _target_node: &NodeId,
+        _envelope: WireEnvelope,
+    ) -> Result<(WireEnvelope, crate::RemoteSession), TransportError> {
+        Err(TransportError::new(
+            "transport does not support authenticated reply evidence",
+        ))
+    }
+
     /// Check if a node is reachable.
     async fn is_reachable(&self, node: &NodeId) -> bool;
+}
+
+/// Transport wrapper enforcing opt-in authentication before successful RPC replies.
+///
+/// Existing `RemoteActorRef::ask` calls need no wire or reply-codec changes.
+/// A denial is a real `TransportError`, never an error body masquerading as a
+/// successful application reply. Fire-and-forget send still relies on the
+/// transport's authenticated connection and the receiver's ingress policy.
+/// Authentication-enabled requests require an ID before transport dispatch.
+pub struct AuthenticatedTransport {
+    transport: Arc<dyn Transport>,
+    authentication: crate::RemoteAuthentication,
+}
+
+impl AuthenticatedTransport {
+    /// Wrap a transport with the listener's immutable authentication configuration.
+    pub fn new(transport: Arc<dyn Transport>, authentication: crate::RemoteAuthentication) -> Self {
+        Self {
+            transport,
+            authentication,
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for AuthenticatedTransport {
+    async fn send(
+        &self,
+        target_node: &NodeId,
+        envelope: WireEnvelope,
+    ) -> Result<(), TransportError> {
+        self.transport.send(target_node, envelope).await
+    }
+
+    async fn send_request(
+        &self,
+        target_node: &NodeId,
+        envelope: WireEnvelope,
+    ) -> Result<WireEnvelope, TransportError> {
+        if !self.authentication.enabled() {
+            return self.transport.send_request(target_node, envelope).await;
+        }
+        self.send_request_authenticated(target_node, envelope)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    async fn send_request_authenticated(
+        &self,
+        target_node: &NodeId,
+        envelope: WireEnvelope,
+    ) -> Result<(WireEnvelope, crate::RemoteSession), TransportError> {
+        let request_id = envelope.request_id;
+        if self.authentication.enabled() && request_id.is_none() {
+            return Err(TransportError::new(
+                "authenticated requests require a request ID",
+            ));
+        }
+        let (reply, session) = self
+            .transport
+            .send_request_authenticated(target_node, envelope)
+            .await?;
+        let peer = self
+            .authentication
+            .authorize(Some(&session), crate::RemotePermission::Reply(&reply))
+            .map_err(|e| TransportError::new(e.to_string()))?;
+        if peer.is_some_and(|peer| peer.node_id() != target_node) {
+            return Err(TransportError::new(
+                "reply came from an unexpected authenticated peer",
+            ));
+        }
+        if reply.request_id != request_id {
+            return Err(TransportError::new(
+                "reply request ID does not match the request",
+            ));
+        }
+        Ok((reply, session))
+    }
+
+    async fn is_reachable(&self, node: &NodeId) -> bool {
+        self.transport.is_reachable(node).await
+    }
 }
 
 // ---------------------------------------------------------------------------
