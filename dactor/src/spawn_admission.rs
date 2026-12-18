@@ -22,6 +22,9 @@ pub struct SpawnLimits {
     pub max_request_id_bytes: usize,
     /// Maximum serialized argument length. Default: 1 MiB.
     pub max_args_bytes: usize,
+    /// Maximum encoded spawn body, checked by built-in routers before decoding.
+    /// Default: the existing 4 MiB protobuf system-message ceiling.
+    pub max_encoded_request_bytes: usize,
     /// Maximum verified peer-ID length in bytes for quota accounting. Default: 1024.
     pub max_peer_id_bytes: usize,
     /// Maximum admitted queued plus executing constructors. Default: 64.
@@ -47,6 +50,7 @@ impl Default for SpawnLimits {
             max_name_bytes: 1024,
             max_request_id_bytes: 256,
             max_args_bytes: 1024 * 1024,
+            max_encoded_request_bytes: crate::proto::MAX_SYSTEM_MSG_SIZE,
             max_peer_id_bytes: 1024,
             max_in_flight: 64,
             max_per_peer_in_flight: 16,
@@ -66,6 +70,7 @@ impl SpawnLimits {
             self.max_name_bytes,
             self.max_request_id_bytes,
             self.max_args_bytes,
+            self.max_encoded_request_bytes,
             self.max_peer_id_bytes,
             self.max_in_flight,
             self.max_per_peer_in_flight,
@@ -188,6 +193,24 @@ impl SpawnAdmission {
             tracked_peers: state.peers.len(),
             history: state.history,
         }
+    }
+
+    /// Check a spawn envelope's body length before authorization or protobuf decoding.
+    ///
+    /// Other system message types are unaffected. This does not account for
+    /// transport buffers or replace the decoded request's field limits.
+    pub fn check_envelope(
+        &self,
+        envelope: &crate::remote::WireEnvelope,
+    ) -> Result<(), SerializationError> {
+        if envelope.message_type == crate::system_actors::SYSTEM_MSG_TYPE_SPAWN
+            && envelope.body.len() > self.limits().max_encoded_request_bytes
+        {
+            return Err(SerializationError::new(
+                "spawn envelope exceeds encoded request limit",
+            ));
+        }
+        Ok(())
     }
 
     /// Reserve before mailbox admission or factory invocation.
@@ -427,6 +450,11 @@ mod tests {
             ..SpawnLimits::default()
         };
         assert!(SpawnAdmission::new(invalid_limits).is_err());
+        assert!(SpawnAdmission::new(SpawnLimits {
+            max_encoded_request_bytes: 0,
+            ..SpawnLimits::default()
+        })
+        .is_err());
     }
 
     #[test]

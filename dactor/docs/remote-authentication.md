@@ -384,6 +384,7 @@ made advisory by Audit. `SpawnLimits` defaults are:
 | --- | --- |
 | Type name / actor name / request ID | 1024 / 1024 / 256 UTF-8 bytes |
 | Serialized constructor arguments | 1 MiB |
+| Encoded spawn request body (`max_encoded_request_bytes`) | 4 MiB |
 | Verified peer ID retained for accounting | 1024 bytes |
 | Global / per-peer queued-plus-executing constructors | 64 / 16 |
 | Global / per-peer starts per one-second fixed window | 1024 / 256 |
@@ -391,6 +392,11 @@ made advisory by Audit. `SpawnLimits` defaults are:
 
 Without authentication, all callers share one anonymous bucket with the
 per-peer limits. Claimed node IDs, request IDs and headers cannot split it.
+This trades caller isolation for bounded total work: one unauthenticated client
+can exhaust the shared 16 in-flight slots or 256 starts in the rate window and deny
+spawns to every other anonymous caller. Enable authentication for per-verified-peer
+isolation; global budgets and underlying resources are still shared, so this is
+not an availability guarantee.
 With authentication, only `VerifiedPeer` selects a peer bucket. Inactive peer
 counters are evictable only after their rate window expires; entries with
 outstanding work cannot be evicted. If the bounded peer table is full, a new
@@ -403,11 +409,28 @@ deployment. The defaults intentionally reject oversized requests or bursts
 that an older unbounded receiver accepted. The existing 4 MiB protobuf payload
 ceiling still applies separately, before per-runtime field checks.
 
+Built-in routers check `envelope.body.len()` against
+`max_encoded_request_bytes` **before either authorization or routing decodes the
+spawn request**, in both authentication modes. The default retains the existing
+4 MiB ceiling; lower it explicitly to limit transient protobuf decode allocations,
+allowing space for metadata and protobuf overhead as well as arguments.
+`max_args_bytes` is a decoded-field limit, not a pre-decode allocation limit.
+Authenticated routing still decodes once for operation authorization and again
+for dispatch; both decodes are bounded by the encoded-body ceiling. Transport
+buffers and concurrent decoding are not counted as constructor reservations.
+
 Runtime routers reserve shared capacity after authentication/authorization and
 protobuf decoding but **before queuing native spawn work**. Native pool workers,
 synchronous runtime helpers, and registries produced by `remote_registry` share
 the same scope; adding workers does not multiply quotas. Both remote factory
 styles reserve before invoking argument codecs or constructors.
+**Registry configuration order:** `runtime.remote_registry(registry)` replaces
+any spawn scope already installed on that registry; it does not merge or narrow
+its budgets. Set `with_spawn_limits` (or install a shared scope) first, then call
+`remote_registry`. A later `with_spawn_limits` creates a new scope and does not
+update registries already returned. Rebind them with `remote_registry` afterward,
+before use, or they retain independent accounting under the old limits. The
+builder does not track previously exported registries or report this as an error.
 Standalone registries can share an explicit scope:
 
 ```rust
@@ -436,6 +459,14 @@ charged until the native message is removed or processed. Waiting-to-enqueue
 work releases its permit when its future is dropped. Failed constructors still
 consume their start-rate charge until the window expires. Fixed windows permit
 bursts at a window boundary; they are not a smooth pacing algorithm.
+
+Cancellation is adapter-specific. Ractor skips a queued constructor if its
+reply channel is already closed when the handler checks it, including the legacy
+`SpawnManagerMsg::HandleRequest` path (an intentional local behavior change).
+Closure after that check can still race with construction. Kameo and Coerce do
+not perform this explicit closed-reply check: a queued constructor may still run
+after its caller disappears, retaining its permit until processing or message
+drop. Do not rely on cancelling an RPC to cancel construction portably.
 
 Kameo's configured bounded spawn mailbox now uses its native bounded channel.
 Block waits with the permit held; RejectWithError and DropNewest return explicit

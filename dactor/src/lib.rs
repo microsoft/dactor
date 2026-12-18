@@ -72,10 +72,11 @@ pub mod remote_authentication;
 pub mod remote_ref;
 /// Shared runtime helpers for adapter implementations.
 pub mod runtime_support;
-/// Supervision strategies (OneForOne, AllForOne, RestForOne).
+/// Shared finite admission budgets for remote actor construction.
 pub mod spawn_admission;
 /// Streaming primitives (StreamSender, StreamReceiver, batching).
 pub mod stream;
+/// Supervision strategies (OneForOne, AllForOne, RestForOne).
 pub mod supervision;
 /// System actors for remote operations (spawn, watch, cancel, directory).
 pub mod system_actors;

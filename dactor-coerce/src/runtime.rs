@@ -962,6 +962,11 @@ impl CoerceRuntime {
     }
 
     /// Configure an application receive registry with this runtime's ingress policy.
+    ///
+    /// Replaces the registry's existing authentication and spawn-admission scope;
+    /// it does not intersect budgets. Configure `with_spawn_limits` first: calling
+    /// it later creates a new scope without updating previously returned registries.
+    /// Call this method again to rebind an earlier registry.
     pub fn remote_registry(&self, registry: TypeRegistry) -> TypeRegistry {
         registry
             .with_remote_authentication(self.remote_authentication.clone())
@@ -969,6 +974,9 @@ impl CoerceRuntime {
     }
 
     /// Configure finite node-wide spawn budgets before starting system actors.
+    ///
+    /// Creates a new scope. Call before `remote_registry`, or rebind any registries
+    /// obtained earlier so they do not retain the old independent scope.
     pub fn with_spawn_limits(
         mut self,
         limits: dactor::SpawnLimits,
@@ -1721,6 +1729,11 @@ impl dactor::system_router::SystemMessageRouter for CoerceRuntime {
         &self,
         envelope: dactor::remote::WireEnvelope,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
+        self.spawn_manager
+            .type_registry()
+            .spawn_admission()
+            .check_envelope(&envelope)
+            .map_err(|e| dactor::system_router::RoutingError::new(e.to_string()))?;
         let peer = dactor::system_router::authorize_system_envelope_with_peer(
             &self.remote_authentication,
             &envelope,
@@ -1735,6 +1748,11 @@ impl dactor::system_router::SystemMessageRouter for CoerceRuntime {
         envelope: dactor::remote::WireEnvelope,
         session: &dactor::RemoteSession,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
+        self.spawn_manager
+            .type_registry()
+            .spawn_admission()
+            .check_envelope(&envelope)
+            .map_err(|e| dactor::system_router::RoutingError::new(e.to_string()))?;
         let peer = dactor::system_router::authorize_system_envelope_with_peer(
             &self.remote_authentication,
             &envelope,

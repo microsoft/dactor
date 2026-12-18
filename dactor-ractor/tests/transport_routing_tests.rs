@@ -38,6 +38,44 @@ fn spawn_test_authentication(enabled: bool) -> dactor::RemoteAuthentication {
 }
 
 #[tokio::test]
+async fn spawn_encoded_limit_precedes_decode_on_both_router_entry_points() {
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(NodeId("peer".into())));
+    for authenticated in [false, true] {
+        let mut limits = dactor::SpawnLimits::default();
+        limits.max_encoded_request_bytes = 2;
+        let runtime = RactorRuntime::new()
+            .with_remote_authentication(spawn_test_authentication(authenticated))
+            .unwrap()
+            .with_spawn_limits(limits)
+            .unwrap();
+        for with_session in [false, true] {
+            for (message_type, size, oversized_spawn) in [
+                (SYSTEM_MSG_TYPE_SPAWN, 3, true),
+                (SYSTEM_MSG_TYPE_SPAWN, 2, false),
+                (SYSTEM_MSG_TYPE_WATCH, 3, false),
+            ] {
+                let envelope = make_envelope(message_type, vec![0xff; size]);
+                let error = if with_session {
+                    runtime
+                        .route_system_envelope_authenticated(envelope, &session)
+                        .await
+                } else {
+                    runtime.route_system_envelope(envelope).await
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error
+                        .message
+                        .contains("spawn envelope exceeds encoded request limit"),
+                    oversized_spawn,
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn spawn_budgets_are_shared_before_native_pool_and_sync_construction() {
     use dactor_ractor::runtime::SystemActorHandle;
     use std::sync::{
