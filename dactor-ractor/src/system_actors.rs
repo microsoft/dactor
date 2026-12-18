@@ -38,6 +38,12 @@ pub enum SpawnManagerMsg {
         request: SpawnRequest,
         reply: oneshot::Sender<SpawnResult>,
     },
+    /// Process work whose shared capacity was reserved before mailbox admission.
+    HandleAdmittedRequest {
+        request: SpawnRequest,
+        permit: dactor::SpawnPermit,
+        reply: oneshot::Sender<SpawnResult>,
+    },
     /// Register a factory for a type name.
     RegisterFactory {
         type_name: String,
@@ -60,6 +66,36 @@ pub struct SpawnManagerState {
     /// Shared ID counter — must be the same `Arc` used by the runtime
     /// to prevent local/remote ActorId collisions.
     next_local: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SpawnManagerState {
+    fn spawn(
+        &mut self,
+        request: &SpawnRequest,
+        permit: Option<dactor::SpawnPermit>,
+    ) -> SpawnResult {
+        let result = match permit {
+            Some(permit) => self.manager.create_admitted_actor(request, permit),
+            None => self.manager.create_actor(request),
+        };
+        match result {
+            Ok(actor) => {
+                let local = self
+                    .next_local
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let actor_id = ActorId {
+                    node: self.node_id.clone(),
+                    local,
+                };
+                self.manager.record_spawn(actor_id.clone());
+                Ok((actor_id, actor))
+            }
+            Err(e) => Err(SpawnResponse::Failure {
+                request_id: request.request_id.clone(),
+                error: e.to_string(),
+            }),
+        }
+    }
 }
 
 impl ractor::Actor for SpawnManagerActor {
@@ -87,24 +123,20 @@ impl ractor::Actor for SpawnManagerActor {
     ) -> Result<(), ractor::ActorProcessingErr> {
         match message {
             SpawnManagerMsg::HandleRequest { request, reply } => {
-                let result = match state.manager.create_actor(&request) {
-                    Ok(actor) => {
-                        let local = state
-                            .next_local
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let actor_id = ActorId {
-                            node: state.node_id.clone(),
-                            local,
-                        };
-                        state.manager.record_spawn(actor_id.clone());
-                        Ok((actor_id, actor))
-                    }
-                    Err(e) => Err(SpawnResponse::Failure {
-                        request_id: request.request_id.clone(),
-                        error: e.to_string(),
-                    }),
-                };
-                let _ = reply.send(result);
+                if !reply.is_closed() {
+                    let result = state.spawn(&request, None);
+                    let _ = reply.send(result);
+                }
+            }
+            SpawnManagerMsg::HandleAdmittedRequest {
+                request,
+                permit,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = state.spawn(&request, Some(permit));
+                    let _ = reply.send(result);
+                }
             }
             SpawnManagerMsg::RegisterFactory {
                 type_name,

@@ -72,9 +72,10 @@ pub mod remote_authentication;
 pub mod remote_ref;
 /// Shared runtime helpers for adapter implementations.
 pub mod runtime_support;
+/// Supervision strategies (OneForOne, AllForOne, RestForOne).
+pub mod spawn_admission;
 /// Streaming primitives (StreamSender, StreamReceiver, batching).
 pub mod stream;
-/// Supervision strategies (OneForOne, AllForOne, RestForOne).
 pub mod supervision;
 /// System actors for remote operations (spawn, watch, cancel, directory).
 pub mod system_actors;
@@ -182,6 +183,7 @@ pub use remote_authentication::{
 pub use remote_ref::{
     ActorRefEnvelope, ActorRefTypeMismatch, RemoteActorRef, RemoteActorRefBuilder,
 };
+pub use spawn_admission::{SpawnAdmission, SpawnAdmissionStats, SpawnLimits, SpawnPermit};
 pub use stream::{BatchConfig, BatchReader, BatchWriter, StreamReceiver};
 pub use stream::{BoxStream, StreamSendError, StreamSender};
 pub use supervision::ChildTerminated;

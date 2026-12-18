@@ -1025,7 +1025,24 @@ impl RactorRuntime {
 
     /// Configure an application receive registry with this runtime's ingress policy.
     pub fn remote_registry(&self, registry: TypeRegistry) -> TypeRegistry {
-        registry.with_remote_authentication(self.remote_authentication.clone())
+        registry
+            .with_remote_authentication(self.remote_authentication.clone())
+            .with_spawn_admission(self.spawn_manager.type_registry().spawn_admission().clone())
+    }
+
+    /// Configure finite node-wide spawn budgets before starting system actors.
+    pub fn with_spawn_limits(
+        mut self,
+        limits: dactor::SpawnLimits,
+    ) -> Result<Self, dactor::SerializationError> {
+        if self.system_actors.is_some() {
+            return Err(dactor::SerializationError::new(
+                "configure spawn limits before starting system actors",
+            ));
+        }
+        self.spawn_manager
+            .set_spawn_admission(dactor::SpawnAdmission::new(limits)?);
+        Ok(self)
     }
 
     /// Set the application version for this node.
@@ -1104,7 +1121,9 @@ impl RactorRuntime {
                 SpawnManagerActor,
                 (
                     self.node_id.clone(),
-                    TypeRegistry::new(),
+                    TypeRegistry::new().with_spawn_admission(
+                        self.spawn_manager.type_registry().spawn_admission().clone(),
+                    ),
                     self.next_local.clone(),
                 ),
             )
@@ -1410,9 +1429,9 @@ impl RactorRuntime {
     /// registering the spawned actor (not via the regular `spawn()` path,
     /// which assigns its own IDs).
     ///
-    /// **Note:** Currently uses the simple factory API (`TypeRegistry::create_actor`).
-    /// For actors with non-trivial `Deps`, use `spawn_manager_mut()` to access
-    /// `TypeRegistry::create_actor_with_deps()` directly.
+    /// Uses guarded closure factories. For non-trivial `Deps`, use
+    /// `spawn_manager().type_registry().create_remote_actor_with_deps(...)`
+    /// with the session, rather than the trusted local factory primitive.
     ///
     /// Returns `Ok((actor_id, actor))` on success, or `Err(SpawnResponse::Failure)`
     /// if the type is not found or deserialization fails.
@@ -1429,13 +1448,18 @@ impl RactorRuntime {
         request: &SpawnRequest,
         session: Option<&dactor::RemoteSession>,
     ) -> Result<(ActorId, Box<dyn std::any::Any + Send>), SpawnResponse> {
-        self.remote_authentication
+        let peer = self
+            .remote_authentication
             .authorize(session, dactor::RemotePermission::Spawn(request))
             .map_err(|e| SpawnResponse::Failure {
                 request_id: request.request_id.clone(),
                 error: e.to_string(),
             })?;
-        match self.spawn_manager.create_actor(request) {
+        let admission = self.spawn_manager.type_registry().spawn_admission();
+        let result = admission
+            .reserve(request, peer.as_ref())
+            .and_then(|permit| self.spawn_manager.create_admitted_actor(request, permit));
+        match result {
             Ok(actor) => {
                 let local = self.next_local.fetch_add(1, Ordering::SeqCst);
                 let actor_id = ActorId {
@@ -1775,12 +1799,13 @@ impl dactor::system_router::SystemMessageRouter for RactorRuntime {
         &self,
         envelope: dactor::remote::WireEnvelope,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
-        dactor::system_router::authorize_system_envelope(
+        let peer = dactor::system_router::authorize_system_envelope_with_peer(
             &self.remote_authentication,
             &envelope,
             None,
         )?;
-        self.route_admitted_system_envelope(envelope).await
+        self.route_admitted_system_envelope(envelope, peer.as_ref())
+            .await
     }
 
     async fn route_system_envelope_authenticated(
@@ -1788,12 +1813,13 @@ impl dactor::system_router::SystemMessageRouter for RactorRuntime {
         envelope: dactor::remote::WireEnvelope,
         session: &dactor::RemoteSession,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
-        dactor::system_router::authorize_system_envelope(
+        let peer = dactor::system_router::authorize_system_envelope_with_peer(
             &self.remote_authentication,
             &envelope,
             Some(session),
         )?;
-        self.route_admitted_system_envelope(envelope).await
+        self.route_admitted_system_envelope(envelope, peer.as_ref())
+            .await
     }
 }
 
@@ -1801,6 +1827,7 @@ impl RactorRuntime {
     async fn route_admitted_system_envelope(
         &self,
         envelope: dactor::remote::WireEnvelope,
+        peer: Option<&dactor::VerifiedPeer>,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
         use dactor::system_actors::*;
         use dactor::system_router::{RoutingError, RoutingOutcome};
@@ -1817,13 +1844,23 @@ impl RactorRuntime {
                 let request = dactor::proto::decode_spawn_request(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode SpawnRequest: {e}")))?;
 
+                drop(envelope);
+                let permit = self
+                    .spawn_manager
+                    .type_registry()
+                    .spawn_admission()
+                    .reserve(&request, peer)
+                    .map_err(|e| RoutingError::new(e.to_string()))?;
                 let req_id = request.request_id.clone();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 refs.spawn_manager
-                    .cast(crate::system_actors::SpawnManagerMsg::HandleRequest {
-                        request,
-                        reply: tx,
-                    })
+                    .cast(
+                        crate::system_actors::SpawnManagerMsg::HandleAdmittedRequest {
+                            request,
+                            permit,
+                            reply: tx,
+                        },
+                    )
                     .map_err(|e| RoutingError::new(format!("SpawnManager mailbox: {e}")))?;
 
                 let result = rx

@@ -128,8 +128,9 @@ pub enum SpawnResponse {
 pub struct SpawnManager {
     /// Type registry for looking up actor factories.
     type_registry: crate::type_registry::TypeRegistry,
-    /// Actors spawned via remote requests.
+    /// Bounded diagnostic history, not active actor ownership.
     spawned: Vec<ActorId>,
+    history_slots: Vec<crate::spawn_admission::SpawnHistoryPermit>,
 }
 
 impl SpawnManager {
@@ -138,6 +139,7 @@ impl SpawnManager {
         Self {
             type_registry,
             spawned: Vec::new(),
+            history_slots: Vec::new(),
         }
     }
 
@@ -151,16 +153,49 @@ impl SpawnManager {
         &self,
         request: &SpawnRequest,
     ) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+        let permit = self
+            .type_registry
+            .spawn_admission()
+            .reserve(request, None)?;
+        self.create_admitted_actor(request, permit)
+    }
+
+    /// Construct using a reservation acquired before mailbox admission.
+    /// The non-cloneable permit must belong to this manager's shared scope.
+    pub fn create_admitted_actor(
+        &self,
+        request: &SpawnRequest,
+        permit: crate::SpawnPermit,
+    ) -> Result<Box<dyn std::any::Any + Send>, SerializationError> {
+        self.type_registry
+            .spawn_admission()
+            .check_permit(request, &permit)?;
         self.type_registry
             .create_actor(&request.type_name, &request.args_bytes)
     }
 
-    /// Record that an actor was spawned via remote request.
-    pub fn record_spawn(&mut self, id: ActorId) {
-        self.spawned.push(id);
+    /// Configure budgets before starting native managers; clears diagnostic history.
+    pub fn set_spawn_admission(&mut self, admission: crate::SpawnAdmission) {
+        self.spawned.clear();
+        self.history_slots.clear();
+        self.type_registry.set_spawn_admission(admission);
     }
 
-    /// List all actors spawned via remote requests.
+    /// Retain a diagnostic ID, bounded across managers sharing admission.
+    ///
+    /// At capacity, replace this manager's oldest entry. If other managers hold
+    /// every slot, this manager skips recording until a slot is released.
+    pub fn record_spawn(&mut self, id: ActorId) {
+        if let Some(slot) = self.type_registry.spawn_admission().reserve_history() {
+            self.spawned.push(id);
+            self.history_slots.push(slot);
+        } else if !self.spawned.is_empty() {
+            self.spawned.rotate_left(1);
+            *self.spawned.last_mut().expect("history is nonempty") = id;
+        }
+    }
+
+    /// Best-effort retained history for this manager, not a live actor inventory.
     pub fn spawned_actors(&self) -> &[ActorId] {
         &self.spawned
     }
@@ -675,13 +710,14 @@ pub struct SystemActorConfig {
     /// Pool size for SpawnManager. `None` = single actor (default).
     ///
     /// When set to `Some(n)`, the runtime spawns `n` SpawnManager instances
-    /// with round-robin routing. Each instance shares a single `TypeRegistry`
-    /// (via `Arc`), so factory registrations are visible to all workers.
+    /// with round-robin routing. Workers have separate factory registries and
+    /// share the runtime's spawn admission scope, including history capacity.
+    /// Factory registration must reach every worker through its adapter's API.
     ///
     /// SpawnManager is safe to pool because:
     /// - Actor ID allocation uses a shared `AtomicU64` counter
-    /// - The type registry is read-only after initial setup
-    /// - Spawn tracking is aggregated at the runtime level
+    /// - Constructors run outside the shared admission lock
+    /// - Concurrency, rate and history budgets are not multiplied by pool size
     pub spawn_manager_pool_size: Option<usize>,
 
     /// Mailbox config for control-plane actors (WatchManager, CancelManager,
