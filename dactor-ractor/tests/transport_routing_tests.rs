@@ -11,6 +11,255 @@ use dactor::system_router::{RoutingOutcome, SystemMessageRouter};
 
 use dactor_ractor::RactorRuntime;
 
+fn spawn_test_authentication(enabled: bool) -> dactor::RemoteAuthentication {
+    use std::sync::Arc;
+    struct Verifier;
+    impl dactor::RemotePeerVerifier for Verifier {
+        fn verify(
+            &self,
+            session: &dactor::RemoteSession,
+        ) -> Result<NodeId, dactor::RemoteAuthenticationError> {
+            session
+                .evidence::<NodeId>()
+                .cloned()
+                .ok_or_else(|| dactor::RemoteAuthenticationError::new("invalid test evidence"))
+        }
+    }
+    if enabled {
+        dactor::RemoteAuthentication::new(
+            true,
+            Some(Arc::new(Verifier)),
+            Some(Arc::new(dactor::AllowAuthenticatedPeers)),
+        )
+        .unwrap()
+    } else {
+        dactor::RemoteAuthentication::default()
+    }
+}
+
+#[tokio::test]
+async fn spawn_encoded_limit_precedes_decode_on_both_router_entry_points() {
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(NodeId("peer".into())));
+    for authenticated in [false, true] {
+        let mut limits = dactor::SpawnLimits::default();
+        limits.max_encoded_request_bytes = 2;
+        let runtime = RactorRuntime::new()
+            .with_remote_authentication(spawn_test_authentication(authenticated))
+            .unwrap()
+            .with_spawn_limits(limits)
+            .unwrap();
+        for with_session in [false, true] {
+            for (message_type, size, oversized_spawn) in [
+                (SYSTEM_MSG_TYPE_SPAWN, 3, true),
+                (SYSTEM_MSG_TYPE_SPAWN, 2, false),
+                (SYSTEM_MSG_TYPE_WATCH, 3, false),
+            ] {
+                let envelope = make_envelope(message_type, vec![0xff; size]);
+                let error = if with_session {
+                    runtime
+                        .route_system_envelope_authenticated(envelope, &session)
+                        .await
+                } else {
+                    runtime.route_system_envelope(envelope).await
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error
+                        .message
+                        .contains("spawn envelope exceeds encoded request limit"),
+                    oversized_spawn,
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn spawn_budgets_are_shared_before_native_pool_and_sync_construction() {
+    use dactor_ractor::runtime::SystemActorHandle;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    for authenticated in [false, true] {
+        let mut limits = dactor::SpawnLimits::default();
+        limits.max_in_flight = 1;
+        limits.max_name_bytes = 8;
+        limits.max_history = 2;
+        limits.window = std::time::Duration::from_secs(3600);
+        let mut runtime = RactorRuntime::new()
+            .with_remote_authentication(spawn_test_authentication(authenticated))
+            .unwrap()
+            .with_spawn_limits(limits)
+            .unwrap();
+        runtime
+            .start_system_actors_with_config(
+                dactor::SystemActorConfig::default().with_spawn_manager_pool_size(2),
+            )
+            .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        runtime.register_factory("limited", move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(42_u64))
+        });
+        let workers = match &runtime.system_actor_refs().unwrap().spawn_manager {
+            SystemActorHandle::Pool(pool) => pool.workers(),
+            _ => panic!("expected pool"),
+        };
+        for worker in workers {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            worker
+                .cast(dactor_ractor::system_actors::SpawnManagerMsg::GetSpawnedActors { reply: tx })
+                .unwrap();
+            rx.await.unwrap();
+        }
+        let request = SpawnRequest {
+            type_name: "limited".into(),
+            name: "actor".into(),
+            args_bytes: vec![],
+            request_id: "r".into(),
+        };
+        let session = dactor::RemoteSession::new(Arc::new(NodeId("peer".into())));
+        let evidence = authenticated.then_some(&session);
+        let admission = runtime
+            .spawn_manager()
+            .type_registry()
+            .spawn_admission()
+            .clone();
+        let queued = admission.reserve(&request, None).unwrap();
+        let envelope = make_envelope(
+            SYSTEM_MSG_TYPE_SPAWN,
+            dactor::proto::encode_spawn_request(request.clone()),
+        );
+        assert!(runtime
+            .route_system_envelope_authenticated(envelope.clone(), &session)
+            .await
+            .is_err());
+        if !authenticated {
+            assert!(runtime
+                .route_system_envelope(envelope.clone())
+                .await
+                .is_err());
+        }
+        assert!(runtime
+            .handle_spawn_request_with_session(&request, evidence)
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        drop(queued);
+        for _ in 0..6 {
+            assert!(matches!(
+                runtime
+                    .route_system_envelope_authenticated(envelope.clone(), &session)
+                    .await
+                    .unwrap(),
+                RoutingOutcome::SpawnCompleted { .. }
+            ));
+        }
+        let _constructed_actor = runtime
+            .handle_spawn_request_with_session(&request, evidence)
+            .unwrap();
+        let mut oversized = request.clone();
+        oversized.name = "too-long-name".into();
+        assert!(runtime
+            .route_system_envelope_authenticated(
+                make_envelope(
+                    SYSTEM_MSG_TYPE_SPAWN,
+                    dactor::proto::encode_spawn_request(oversized.clone())
+                ),
+                &session
+            )
+            .await
+            .is_err());
+        assert!(runtime
+            .handle_spawn_request_with_session(&oversized, evidence)
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 7);
+        let workers = match &runtime.system_actor_refs().unwrap().spawn_manager {
+            SystemActorHandle::Pool(pool) => pool.workers(),
+            _ => panic!("expected pool"),
+        };
+        let mut retained = runtime.spawn_manager().spawned_actors().len();
+        for worker in workers {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            worker
+                .cast(dactor_ractor::system_actors::SpawnManagerMsg::GetSpawnedActors { reply: tx })
+                .unwrap();
+            retained += rx.await.unwrap().len();
+        }
+        assert_eq!(retained, 2);
+        assert_eq!(admission.stats().history, 2);
+        assert_eq!(admission.stats().in_flight, 0);
+    }
+}
+
+#[tokio::test]
+async fn spawn_rate_uses_verified_peers_or_one_anonymous_bucket() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    for authenticated in [false, true] {
+        let mut limits = dactor::SpawnLimits::default();
+        limits.max_per_peer_starts_per_window = 1;
+        limits.window = std::time::Duration::from_secs(3600);
+        let mut runtime = RactorRuntime::new()
+            .with_remote_authentication(spawn_test_authentication(authenticated))
+            .unwrap()
+            .with_spawn_limits(limits)
+            .unwrap();
+        runtime.start_system_actors().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        runtime.register_factory("limited", move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(42_u64))
+        });
+        let request = SpawnRequest {
+            type_name: "limited".into(),
+            name: "actor".into(),
+            args_bytes: vec![],
+            request_id: "r".into(),
+        };
+        let envelope = make_envelope(
+            SYSTEM_MSG_TYPE_SPAWN,
+            dactor::proto::encode_spawn_request(request.clone()),
+        );
+        let a = dactor::RemoteSession::new(Arc::new(NodeId("a".into())));
+        let b = dactor::RemoteSession::new(Arc::new(NodeId("b".into())));
+        assert!(matches!(
+            runtime
+                .route_system_envelope_authenticated(envelope.clone(), &a)
+                .await
+                .unwrap(),
+            RoutingOutcome::SpawnCompleted { .. }
+        ));
+        assert!(runtime
+            .route_system_envelope_authenticated(envelope.clone(), &a)
+            .await
+            .is_err());
+        let second = runtime
+            .route_system_envelope_authenticated(envelope, &b)
+            .await;
+        if authenticated {
+            assert!(matches!(
+                second.unwrap(),
+                RoutingOutcome::SpawnCompleted { .. }
+            ));
+        } else {
+            assert!(second.is_err());
+        }
+        assert!(runtime
+            .handle_spawn_request_with_session(&request, authenticated.then_some(&a))
+            .is_err());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            if authenticated { 2 } else { 1 }
+        );
+    }
+}
+
 #[tokio::test]
 async fn required_authentication_gates_native_and_legacy_ingress() {
     use std::sync::{

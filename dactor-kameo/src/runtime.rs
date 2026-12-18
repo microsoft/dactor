@@ -914,6 +914,7 @@ pub struct KameoRuntime {
 /// References to the native kameo system actors spawned by the runtime.
 pub struct KameoSystemActorRefs {
     pub spawn_managers: Vec<kameo::actor::ActorRef<crate::system_actors::SpawnManagerActor>>,
+    spawn_overflow: Option<dactor::OverflowStrategy>,
     spawn_manager_counter: std::sync::atomic::AtomicU64,
     pub watch_manager: kameo::actor::ActorRef<crate::system_actors::WatchManagerActor>,
     pub cancel_manager: kameo::actor::ActorRef<crate::system_actors::CancelManagerActor>,
@@ -989,8 +990,33 @@ impl KameoRuntime {
     }
 
     /// Configure an application receive registry with this runtime's ingress policy.
+    ///
+    /// Replaces the registry's existing authentication and spawn-admission scope;
+    /// it does not intersect budgets. Configure `with_spawn_limits` first: calling
+    /// it later creates a new scope without updating previously returned registries.
+    /// Call this method again to rebind an earlier registry.
     pub fn remote_registry(&self, registry: TypeRegistry) -> TypeRegistry {
-        registry.with_remote_authentication(self.remote_authentication.clone())
+        registry
+            .with_remote_authentication(self.remote_authentication.clone())
+            .with_spawn_admission(self.spawn_manager.type_registry().spawn_admission().clone())
+    }
+
+    /// Configure finite node-wide spawn budgets before starting system actors.
+    ///
+    /// Creates a new scope. Call before `remote_registry`, or rebind any registries
+    /// obtained earlier so they do not retain the old independent scope.
+    pub fn with_spawn_limits(
+        mut self,
+        limits: dactor::SpawnLimits,
+    ) -> Result<Self, dactor::SerializationError> {
+        if self.system_actors.is_some() {
+            return Err(dactor::SerializationError::new(
+                "configure spawn limits before starting system actors",
+            ));
+        }
+        self.spawn_manager
+            .set_spawn_admission(dactor::SpawnAdmission::new(limits)?);
+        Ok(self)
     }
 
     /// Set the application version for this node.
@@ -1048,10 +1074,15 @@ impl KameoRuntime {
             let spawn_mgr_ref = SpawnManagerActor::spawn_with_mailbox(
                 (
                     self.node_id.clone(),
-                    TypeRegistry::new(),
+                    TypeRegistry::new().with_spawn_admission(
+                        self.spawn_manager.type_registry().spawn_admission().clone(),
+                    ),
                     self.next_local.clone(),
                 ),
-                kameo::mailbox::unbounded(),
+                match &config.spawn_manager_mailbox {
+                    MailboxConfig::Unbounded => kameo::mailbox::unbounded(),
+                    MailboxConfig::Bounded { capacity, .. } => kameo::mailbox::bounded(*capacity),
+                },
             );
             spawn_refs.push(spawn_mgr_ref);
         }
@@ -1063,6 +1094,10 @@ impl KameoRuntime {
 
         self.system_actors = Some(KameoSystemActorRefs {
             spawn_managers: spawn_refs,
+            spawn_overflow: match config.spawn_manager_mailbox {
+                MailboxConfig::Unbounded => None,
+                MailboxConfig::Bounded { overflow, .. } => Some(overflow),
+            },
             spawn_manager_counter: std::sync::atomic::AtomicU64::new(0),
             watch_manager: watch_mgr_ref,
             cancel_manager: cancel_mgr_ref,
@@ -1301,9 +1336,9 @@ impl KameoRuntime {
     /// registering the spawned actor (not via the regular `spawn()` path,
     /// which assigns its own IDs).
     ///
-    /// **Note:** Currently uses the simple factory API (`TypeRegistry::create_actor`).
-    /// For actors with non-trivial `Deps`, use `spawn_manager_mut()` to access
-    /// `TypeRegistry::create_actor_with_deps()` directly.
+    /// Uses guarded closure factories. For non-trivial `Deps`, use
+    /// `spawn_manager().type_registry().create_remote_actor_with_deps(...)`
+    /// with the session, rather than the trusted local factory primitive.
     ///
     /// Returns `Ok((actor_id, actor))` on success, or `Err(SpawnResponse::Failure)`
     /// if the type is not found or deserialization fails.
@@ -1320,13 +1355,18 @@ impl KameoRuntime {
         request: &SpawnRequest,
         session: Option<&dactor::RemoteSession>,
     ) -> Result<(ActorId, Box<dyn std::any::Any + Send>), SpawnResponse> {
-        self.remote_authentication
+        let peer = self
+            .remote_authentication
             .authorize(session, dactor::RemotePermission::Spawn(request))
             .map_err(|e| SpawnResponse::Failure {
                 request_id: request.request_id.clone(),
                 error: e.to_string(),
             })?;
-        match self.spawn_manager.create_actor(request) {
+        let admission = self.spawn_manager.type_registry().spawn_admission();
+        let result = admission
+            .reserve(request, peer.as_ref())
+            .and_then(|permit| self.spawn_manager.create_admitted_actor(request, permit));
+        match result {
             Ok(actor) => {
                 let local = self.next_local.fetch_add(1, Ordering::SeqCst);
                 let actor_id = ActorId {
@@ -1664,12 +1704,18 @@ impl dactor::system_router::SystemMessageRouter for KameoRuntime {
         &self,
         envelope: dactor::remote::WireEnvelope,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
-        dactor::system_router::authorize_system_envelope(
+        self.spawn_manager
+            .type_registry()
+            .spawn_admission()
+            .check_envelope(&envelope)
+            .map_err(|e| dactor::system_router::RoutingError::new(e.to_string()))?;
+        let peer = dactor::system_router::authorize_system_envelope_with_peer(
             &self.remote_authentication,
             &envelope,
             None,
         )?;
-        self.route_admitted_system_envelope(envelope).await
+        self.route_admitted_system_envelope(envelope, peer.as_ref())
+            .await
     }
 
     async fn route_system_envelope_authenticated(
@@ -1677,12 +1723,18 @@ impl dactor::system_router::SystemMessageRouter for KameoRuntime {
         envelope: dactor::remote::WireEnvelope,
         session: &dactor::RemoteSession,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
-        dactor::system_router::authorize_system_envelope(
+        self.spawn_manager
+            .type_registry()
+            .spawn_admission()
+            .check_envelope(&envelope)
+            .map_err(|e| dactor::system_router::RoutingError::new(e.to_string()))?;
+        let peer = dactor::system_router::authorize_system_envelope_with_peer(
             &self.remote_authentication,
             &envelope,
             Some(session),
         )?;
-        self.route_admitted_system_envelope(envelope).await
+        self.route_admitted_system_envelope(envelope, peer.as_ref())
+            .await
     }
 }
 
@@ -1690,6 +1742,7 @@ impl KameoRuntime {
     async fn route_admitted_system_envelope(
         &self,
         envelope: dactor::remote::WireEnvelope,
+        peer: Option<&dactor::VerifiedPeer>,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
         use dactor::system_actors::*;
         use dactor::system_router::{RoutingError, RoutingOutcome};
@@ -1706,12 +1759,29 @@ impl KameoRuntime {
                 let request = dactor::proto::decode_spawn_request(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode SpawnRequest: {e}")))?;
 
+                drop(envelope);
+                let permit = self
+                    .spawn_manager
+                    .type_registry()
+                    .spawn_admission()
+                    .reserve(&request, peer)
+                    .map_err(|e| RoutingError::new(e.to_string()))?;
                 let req_id = request.request_id.clone();
-                let outcome = refs
+                let ask = refs
                     .spawn_manager()
-                    .ask(crate::system_actors::HandleSpawnRequest(request))
-                    .await
-                    .map_err(|e| RoutingError::new(format!("SpawnManager ask: {e}")))?;
+                    .ask(crate::system_actors::HandleAdmittedSpawnRequest { request, permit });
+                let outcome = if matches!(
+                    refs.spawn_overflow,
+                    Some(
+                        dactor::OverflowStrategy::RejectWithError
+                            | dactor::OverflowStrategy::DropNewest
+                    )
+                ) {
+                    ask.try_send().await
+                } else {
+                    ask.await
+                }
+                .map_err(|e| RoutingError::new(format!("SpawnManager ask: {e}")))?;
 
                 match outcome {
                     crate::system_actors::SpawnOutcome::Success { actor_id, .. } => {

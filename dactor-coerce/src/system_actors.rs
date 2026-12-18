@@ -89,14 +89,23 @@ impl Actor for SpawnManagerActor {}
 /// Message: process a remote spawn request.
 pub struct HandleSpawnRequest(pub SpawnRequest);
 
-impl Message for HandleSpawnRequest {
-    type Result = SpawnOutcome;
+/// Work with shared capacity reserved before mailbox admission.
+pub struct HandleAdmittedSpawnRequest {
+    pub request: SpawnRequest,
+    pub permit: dactor::SpawnPermit,
 }
 
-#[async_trait::async_trait]
-impl Handler<HandleSpawnRequest> for SpawnManagerActor {
-    async fn handle(&mut self, msg: HandleSpawnRequest, _ctx: &mut ActorContext) -> SpawnOutcome {
-        match self.manager.create_actor(&msg.0) {
+impl SpawnManagerActor {
+    fn construct(
+        &mut self,
+        request: &SpawnRequest,
+        permit: Option<dactor::SpawnPermit>,
+    ) -> SpawnOutcome {
+        let result = match permit {
+            Some(permit) => self.manager.create_admitted_actor(request, permit),
+            None => self.manager.create_actor(request),
+        };
+        match result {
             Ok(actor) => {
                 let local = self.next_local.fetch_add(1, Ordering::SeqCst);
                 let actor_id = ActorId {
@@ -107,10 +116,36 @@ impl Handler<HandleSpawnRequest> for SpawnManagerActor {
                 SpawnOutcome::success(actor_id, actor)
             }
             Err(e) => SpawnOutcome::Failure(SpawnResponse::Failure {
-                request_id: msg.0.request_id.clone(),
+                request_id: request.request_id.clone(),
                 error: e.to_string(),
             }),
         }
+    }
+}
+
+impl Message for HandleSpawnRequest {
+    type Result = SpawnOutcome;
+}
+
+#[async_trait::async_trait]
+impl Handler<HandleSpawnRequest> for SpawnManagerActor {
+    async fn handle(&mut self, msg: HandleSpawnRequest, _ctx: &mut ActorContext) -> SpawnOutcome {
+        self.construct(&msg.0, None)
+    }
+}
+
+impl Message for HandleAdmittedSpawnRequest {
+    type Result = SpawnOutcome;
+}
+
+#[async_trait::async_trait]
+impl Handler<HandleAdmittedSpawnRequest> for SpawnManagerActor {
+    async fn handle(
+        &mut self,
+        msg: HandleAdmittedSpawnRequest,
+        _ctx: &mut ActorContext,
+    ) -> SpawnOutcome {
+        self.construct(&msg.request, Some(msg.permit))
     }
 }
 

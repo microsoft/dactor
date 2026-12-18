@@ -69,15 +69,23 @@ impl kameo::Actor for SpawnManagerActor {
 /// Message: process a remote spawn request.
 pub struct HandleSpawnRequest(pub SpawnRequest);
 
-impl kameo::message::Message<HandleSpawnRequest> for SpawnManagerActor {
-    type Reply = SpawnOutcome;
+/// Work with shared capacity reserved before mailbox admission.
+pub struct HandleAdmittedSpawnRequest {
+    pub request: SpawnRequest,
+    pub permit: dactor::SpawnPermit,
+}
 
-    async fn handle(
+impl SpawnManagerActor {
+    fn construct(
         &mut self,
-        msg: HandleSpawnRequest,
-        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        match self.manager.create_actor(&msg.0) {
+        request: &SpawnRequest,
+        permit: Option<dactor::SpawnPermit>,
+    ) -> SpawnOutcome {
+        let result = match permit {
+            Some(permit) => self.manager.create_admitted_actor(request, permit),
+            None => self.manager.create_actor(request),
+        };
+        match result {
             Ok(actor) => {
                 let local = self.next_local.fetch_add(1, Ordering::SeqCst);
                 let actor_id = ActorId {
@@ -88,10 +96,34 @@ impl kameo::message::Message<HandleSpawnRequest> for SpawnManagerActor {
                 SpawnOutcome::Success { actor_id, actor }
             }
             Err(e) => SpawnOutcome::Failure(SpawnResponse::Failure {
-                request_id: msg.0.request_id.clone(),
+                request_id: request.request_id.clone(),
                 error: e.to_string(),
             }),
         }
+    }
+}
+
+impl kameo::message::Message<HandleSpawnRequest> for SpawnManagerActor {
+    type Reply = SpawnOutcome;
+
+    async fn handle(
+        &mut self,
+        msg: HandleSpawnRequest,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.construct(&msg.0, None)
+    }
+}
+
+impl kameo::message::Message<HandleAdmittedSpawnRequest> for SpawnManagerActor {
+    type Reply = SpawnOutcome;
+
+    async fn handle(
+        &mut self,
+        msg: HandleAdmittedSpawnRequest,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.construct(&msg.request, Some(msg.permit))
     }
 }
 
