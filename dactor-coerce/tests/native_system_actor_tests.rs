@@ -149,12 +149,26 @@ async fn cp5_watch_manager_watch_and_notify() {
         local: 10,
     };
 
-    refs.watch_manager
-        .send(RemoteWatch {
+    assert!(refs
+        .watch_manager
+        .send(TryRemoteWatch(RemoteWatch {
             target: target.clone(),
             watcher: watcher.clone(),
-        })
+        }))
         .await
+        .unwrap()
+        .is_err());
+    let _live = runtime
+        .watch_manager()
+        .register_live_target(target.clone())
+        .unwrap();
+    refs.watch_manager
+        .send(TryRemoteWatch(RemoteWatch {
+            target: target.clone(),
+            watcher: watcher.clone(),
+        }))
+        .await
+        .unwrap()
         .unwrap();
 
     let count = refs.watch_manager.send(GetWatchedCount).await.unwrap();
@@ -188,12 +202,17 @@ async fn cp5_watch_manager_unwatch() {
         local: 10,
     };
 
+    let _live = runtime
+        .watch_manager()
+        .register_live_target(target.clone())
+        .unwrap();
     refs.watch_manager
-        .send(RemoteWatch {
+        .send(TryRemoteWatch(RemoteWatch {
             target: target.clone(),
             watcher: watcher.clone(),
-        })
+        }))
         .await
+        .unwrap()
         .unwrap();
 
     refs.watch_manager

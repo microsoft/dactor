@@ -171,13 +171,30 @@ async fn na2_watch_manager_actor_watch_and_notify() {
         local: 10,
     };
 
-    // Watch
+    let (tx, rx) = tokio::sync::oneshot::channel();
     actor_ref
-        .cast(WatchManagerMsg::Watch {
+        .cast(WatchManagerMsg::TryWatch {
             target: target.clone(),
             watcher: watcher.clone(),
+            reply: tx,
+        })
+        .unwrap();
+    assert!(rx.await.unwrap().is_err());
+
+    let manager = dactor::WatchManager::new();
+    let _live = manager.register_live_target(target.clone()).unwrap();
+    actor_ref
+        .cast(WatchManagerMsg::Configure { manager })
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    actor_ref
+        .cast(WatchManagerMsg::TryWatch {
+            target: target.clone(),
+            watcher: watcher.clone(),
+            reply: tx,
         })
         .expect("send failed");
+    rx.await.unwrap().unwrap();
 
     tokio::task::yield_now().await;
 
@@ -227,6 +244,11 @@ async fn na2_watch_manager_actor_unwatch() {
         local: 10,
     };
 
+    let manager = dactor::WatchManager::new();
+    let _live = manager.register_live_target(target.clone()).unwrap();
+    actor_ref
+        .cast(WatchManagerMsg::Configure { manager })
+        .unwrap();
     actor_ref
         .cast(WatchManagerMsg::Watch {
             target: target.clone(),

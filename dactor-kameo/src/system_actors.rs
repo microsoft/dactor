@@ -186,9 +186,40 @@ impl kameo::Actor for WatchManagerActor {
 }
 
 /// Message: register a remote watch.
+pub struct ConfigureWatchManager(pub WatchManager);
+
+impl kameo::message::Message<ConfigureWatchManager> for WatchManagerActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: ConfigureWatchManager,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) {
+        self.manager = msg.0;
+    }
+}
+
+/// Message: register a remote watch.
 pub struct RemoteWatch {
     pub target: ActorId,
     pub watcher: ActorId,
+}
+
+/// Fallible trusted-local watch admission against shared live inventory.
+pub struct TryRemoteWatch(pub RemoteWatch);
+
+impl kameo::message::Message<TryRemoteWatch> for WatchManagerActor {
+    type Reply = Result<(), dactor::SerializationError>;
+
+    async fn handle(
+        &mut self,
+        msg: TryRemoteWatch,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.manager
+            .try_watch(msg.0.target, msg.0.watcher, None, None)
+    }
 }
 
 impl kameo::message::Message<RemoteWatch> for WatchManagerActor {
@@ -199,7 +230,9 @@ impl kameo::message::Message<RemoteWatch> for WatchManagerActor {
         msg: RemoteWatch,
         _ctx: &mut kameo::message::Context<Self, Self::Reply>,
     ) {
-        self.manager.watch(msg.target, msg.watcher);
+        if let Err(error) = self.manager.try_watch(msg.target, msg.watcher, None, None) {
+            tracing::warn!(%error, "trusted native watch rejected");
+        }
     }
 }
 

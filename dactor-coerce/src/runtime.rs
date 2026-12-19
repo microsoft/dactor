@@ -94,6 +94,8 @@ struct CoerceDactorActor<A: Actor> {
     ctx: ActorContext,
     interceptors: Vec<Box<dyn InboundInterceptor>>,
     watchers: WatcherMap,
+    remote_watches: WatchManager,
+    remote_target: Option<dactor::WatchTarget>,
     stop_reason: Option<String>,
     dead_letter_handler: Arc<Option<Arc<dyn DeadLetterHandler>>>,
     /// Notified when the actor stops (for await_stop).
@@ -105,9 +107,15 @@ struct CoerceDactorActor<A: Actor> {
 impl<A: Actor + Send + Sync + 'static> CoerceActor for CoerceDactorActor<A> {
     async fn started(&mut self, _ctx: &mut CoerceActorCtx) {
         self.actor.on_start(&mut self.ctx).await;
+        self.remote_target = Some(
+            self.remote_watches
+                .register_live_target(self.ctx.actor_id.clone())
+                .expect("unique local watch target"),
+        );
     }
 
     async fn stopped(&mut self, _ctx: &mut CoerceActorCtx) {
+        self.remote_target.take();
         // Reset context to lifecycle semantics before on_stop
         self.ctx.send_mode = None;
         self.ctx.headers = Headers::new();
@@ -991,6 +999,20 @@ impl CoerceRuntime {
         Ok(self)
     }
 
+    /// Configure shared watch limits before any native actors are started.
+    pub fn with_watch_limits(
+        mut self,
+        limits: dactor::WatchLimits,
+    ) -> Result<Self, dactor::SerializationError> {
+        if self.system_actors.is_some() || self.next_local.load(Ordering::SeqCst) != 1 {
+            return Err(dactor::SerializationError::new(
+                "configure watch limits before spawning actors",
+            ));
+        }
+        self.watch_manager = WatchManager::with_limits(limits)?;
+        Ok(self)
+    }
+
     /// Set the application version for this node.
     ///
     /// This is your application's release version (e.g., "2.3.1"), not the
@@ -1101,7 +1123,7 @@ impl CoerceRuntime {
             spawn_refs.push(spawn_mgr_ref);
         }
 
-        let watch_mgr = WatchManagerActor::new();
+        let watch_mgr = WatchManagerActor::with_manager(self.watch_manager.clone());
         let cancel_mgr = CancelManagerActor::new();
         let node_dir = NodeDirectoryActor::new();
 
@@ -1213,6 +1235,8 @@ impl CoerceRuntime {
             ctx: ActorContext::new(actor_id.clone(), actor_name.clone()),
             interceptors,
             watchers: self.watchers.clone(),
+            remote_watches: self.watch_manager.clone(),
+            remote_target: None,
             stop_reason: None,
             dead_letter_handler: self.dead_letter_handler.clone(),
             stop_notifier: Mutex::new(Some(stop_tx)),
@@ -1439,15 +1463,16 @@ impl CoerceRuntime {
         watcher: ActorId,
         session: Option<&dactor::RemoteSession>,
     ) -> Result<(), dactor::RemoteAuthenticationError> {
-        dactor::system_router::authorize_watch(
+        let peer = dactor::system_router::authorize_watch_with_peer(
             &self.remote_authentication,
             session,
             &target,
             &watcher,
             false,
         )?;
-        self.watch_manager.watch(target, watcher);
-        Ok(())
+        self.watch_manager
+            .try_watch(target, watcher, peer.as_ref(), session)
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))
     }
 
     /// Remove a remote watch subscription.
@@ -1466,24 +1491,34 @@ impl CoerceRuntime {
         watcher: &ActorId,
         session: Option<&dactor::RemoteSession>,
     ) -> Result<(), dactor::RemoteAuthenticationError> {
-        dactor::system_router::authorize_watch(
+        let peer = dactor::system_router::authorize_watch_with_peer(
             &self.remote_authentication,
             session,
             target,
             watcher,
             true,
         )?;
-        self.watch_manager.unwatch(target, watcher);
-        Ok(())
+        self.watch_manager
+            .try_unwatch(target, watcher, peer.as_ref())
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))
     }
 
     /// Called when a local actor terminates. Returns notifications for all
     /// remote watchers that should be sent to their respective nodes.
     ///
-    /// **Note:** This must be called explicitly by the integration layer.
-    /// It is not yet automatically wired into coerce's actor stop lifecycle.
+    /// Native lifecycle also queues notifications in the shared manager.
     pub fn notify_terminated(&mut self, terminated: &ActorId) -> Vec<WatchNotification> {
         self.watch_manager.on_terminated(terminated)
+    }
+
+    /// Drain native termination notifications for delivery by the transport.
+    pub fn take_watch_notifications(&self) -> Vec<WatchNotification> {
+        self.watch_manager.take_notifications()
+    }
+
+    /// Trusted transport hook: reclaim this connection's watches and close admission.
+    pub fn remove_watch_session(&self, session: &dactor::RemoteSession) {
+        self.watch_manager.remove_session(session);
     }
 
     // -----------------------------------------------------------------------
@@ -1739,7 +1774,7 @@ impl dactor::system_router::SystemMessageRouter for CoerceRuntime {
             &envelope,
             None,
         )?;
-        self.route_admitted_system_envelope(envelope, peer.as_ref())
+        self.route_admitted_system_envelope(envelope, peer.as_ref(), None)
             .await
     }
 
@@ -1758,7 +1793,7 @@ impl dactor::system_router::SystemMessageRouter for CoerceRuntime {
             &envelope,
             Some(session),
         )?;
-        self.route_admitted_system_envelope(envelope, peer.as_ref())
+        self.route_admitted_system_envelope(envelope, peer.as_ref(), Some(session))
             .await
     }
 }
@@ -1768,6 +1803,7 @@ impl CoerceRuntime {
         &self,
         envelope: dactor::remote::WireEnvelope,
         peer: Option<&dactor::VerifiedPeer>,
+        session: Option<&dactor::RemoteSession>,
     ) -> Result<dactor::system_router::RoutingOutcome, dactor::system_router::RoutingError> {
         use dactor::system_actors::*;
         use dactor::system_router::{RoutingError, RoutingOutcome};
@@ -1821,12 +1857,9 @@ impl CoerceRuntime {
                 let request = dactor::proto::decode_watch_request(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode WatchRequest: {e}")))?;
 
-                refs.watch_manager
-                    .notify(crate::system_actors::RemoteWatch {
-                        target: request.target,
-                        watcher: request.watcher,
-                    })
-                    .map_err(|e| RoutingError::new(format!("WatchManager notify: {e}")))?;
+                self.watch_manager
+                    .try_watch(request.target, request.watcher, peer, session)
+                    .map_err(|e| RoutingError::new(e.to_string()))?;
 
                 Ok(RoutingOutcome::Acknowledged)
             }
@@ -1835,12 +1868,9 @@ impl CoerceRuntime {
                 let request = dactor::proto::decode_unwatch_request(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode UnwatchRequest: {e}")))?;
 
-                refs.watch_manager
-                    .notify(crate::system_actors::RemoteUnwatch {
-                        target: request.target,
-                        watcher: request.watcher,
-                    })
-                    .map_err(|e| RoutingError::new(format!("WatchManager notify: {e}")))?;
+                self.watch_manager
+                    .try_unwatch(&request.target, &request.watcher, peer)
+                    .map_err(|e| RoutingError::new(e.to_string()))?;
 
                 Ok(RoutingOutcome::Acknowledged)
             }

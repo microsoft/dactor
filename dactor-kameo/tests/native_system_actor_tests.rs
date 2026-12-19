@@ -139,11 +139,21 @@ async fn na6_watch_manager_watch_and_notify() {
         local: 10,
     };
 
-    actor_ref
-        .ask(RemoteWatch {
+    assert!(actor_ref
+        .ask(TryRemoteWatch(RemoteWatch {
             target: target.clone(),
             watcher: watcher.clone(),
-        })
+        }))
+        .await
+        .is_err());
+    let manager = dactor::WatchManager::new();
+    let _live = manager.register_live_target(target.clone()).unwrap();
+    actor_ref.ask(ConfigureWatchManager(manager)).await.unwrap();
+    actor_ref
+        .ask(TryRemoteWatch(RemoteWatch {
+            target: target.clone(),
+            watcher: watcher.clone(),
+        }))
         .await
         .expect("watch failed");
 
@@ -175,11 +185,14 @@ async fn na6_watch_manager_unwatch() {
         local: 10,
     };
 
+    let manager = dactor::WatchManager::new();
+    let _live = manager.register_live_target(target.clone()).unwrap();
+    actor_ref.ask(ConfigureWatchManager(manager)).await.unwrap();
     actor_ref
-        .ask(RemoteWatch {
+        .ask(TryRemoteWatch(RemoteWatch {
             target: target.clone(),
             watcher: watcher.clone(),
-        })
+        }))
         .await
         .expect("watch failed");
 

@@ -40,17 +40,35 @@ impl std::error::Error for RemoteAuthenticationError {}
 #[derive(Clone)]
 pub struct RemoteSession {
     evidence: Arc<dyn Any + Send + Sync>,
+    connection: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RemoteSession {
     /// Wrap transport-owned connection evidence.
     pub fn new(evidence: Arc<dyn Any + Send + Sync>) -> Self {
-        Self { evidence }
+        Self {
+            evidence,
+            connection: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
     /// Inspect the connection evidence from a configured verifier.
     pub fn evidence<T: Any>(&self) -> Option<&T> {
         self.evidence.downcast_ref()
+    }
+
+    /// Whether trusted transport cleanup has closed this connection for watch admission.
+    pub fn is_closed(&self) -> bool {
+        self.connection.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn close(&self) {
+        self.connection
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection, &other.connection)
     }
 }
 
