@@ -159,6 +159,15 @@ pub fn authorize_system_envelope(
     envelope: &WireEnvelope,
     session: Option<&crate::RemoteSession>,
 ) -> Result<(), RoutingError> {
+    authorize_system_envelope_with_peer(config, envelope, session).map(|_| ())
+}
+
+/// Authorize and retain verified peer identity for receiver-owned resource quotas.
+pub fn authorize_system_envelope_with_peer(
+    config: &crate::RemoteAuthentication,
+    envelope: &WireEnvelope,
+    session: Option<&crate::RemoteSession>,
+) -> Result<Option<crate::VerifiedPeer>, RoutingError> {
     use crate::RemotePermission;
     use system_actors::*;
 
@@ -167,7 +176,7 @@ pub fn authorize_system_envelope(
         .map_err(|e| RoutingError::new(e.to_string()))?;
     validate_system_message_type(&envelope.message_type)?;
     let Some(peer) = peer else {
-        return Ok(());
+        return Ok(None);
     };
     let decode_error = |e: crate::remote::SerializationError| RoutingError::new(e.to_string());
     let result = match envelope.message_type.as_str() {
@@ -224,7 +233,9 @@ pub fn authorize_system_envelope(
         }
         _ => unreachable!("validated system message type"),
     };
-    result.map_err(|e| RoutingError::new(e.to_string()))
+    result
+        .map(|()| Some(peer))
+        .map_err(|e| RoutingError::new(e.to_string()))
 }
 
 /// Validates that an envelope carries a known system message type and returns

@@ -6,6 +6,17 @@ use dactor::system_router::authorize_system_envelope;
 use dactor::*;
 use tracing::{span, Event, Metadata, Subscriber};
 
+fn with_audit_capture(events: Arc<Mutex<Vec<String>>>, action: impl FnOnce()) {
+    // Keep a global no-op dispatch so tracing does not cache a parallel test's
+    // thread-local default via its single-dispatch optimization.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
+            .unwrap();
+    });
+    tracing::subscriber::with_default(Capture(events), action);
+}
+
 struct Capture(Arc<Mutex<Vec<String>>>);
 impl Subscriber for Capture {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
@@ -208,7 +219,7 @@ fn live_authorization_rollout_is_shared_with_existing_registry_and_audits_denial
         Ok(Box::new(42_u64))
     });
     let events = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(events.clone()), || {
+    with_audit_capture(events.clone(), || {
         let e = envelope("app", b"secret body must not enter audit logs".to_vec());
         let session = RemoteSession::new(Arc::new(NodeId("trusted".into())));
         assert!(receive_envelope_body_authenticated(&e, &registry, &session).is_ok());
@@ -248,7 +259,7 @@ fn watcher_ownership_and_system_permissions_follow_authorization_mode() {
         local: 1,
     };
     let events = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(events.clone()), || {
+    with_audit_capture(events.clone(), || {
         for mode in [
             RemoteAuthorizationMode::Disabled,
             RemoteAuthorizationMode::Audit,

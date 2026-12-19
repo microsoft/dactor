@@ -374,6 +374,130 @@ separate default-disabled registry on an authenticated listener. Local control
 and discovery code may use those capabilities deliberately. A library cannot
 isolate itself from trusted code in the same process.
 
+## Spawn resource admission
+
+Spawn resource controls are independent of authentication and authorization:
+they apply even when authentication or authorization is Disabled, and are not
+made advisory by Audit. `SpawnLimits` defaults are:
+
+| Resource | Default |
+| --- | --- |
+| Type name / actor name / request ID | 1024 / 1024 / 256 UTF-8 bytes |
+| Serialized constructor arguments | 1 MiB |
+| Encoded spawn request body (`max_encoded_request_bytes`) | 4 MiB |
+| Verified peer ID retained for accounting | 1024 bytes |
+| Global / per-peer queued-plus-executing constructors | 64 / 16 |
+| Global / per-peer starts per one-second fixed window | 1024 / 256 |
+| Tracked verified peers / diagnostic history IDs | 1024 / 1024 |
+
+Without authentication, all callers share one anonymous bucket with the
+per-peer limits. Claimed node IDs, request IDs and headers cannot split it.
+This trades caller isolation for bounded total work: one unauthenticated client
+can exhaust the shared 16 in-flight slots or 256 starts in the rate window and deny
+spawns to every other anonymous caller. Enable authentication for per-verified-peer
+isolation; global budgets and underlying resources are still shared, so this is
+not an availability guarantee.
+With authentication, only `VerifiedPeer` selects a peer bucket. Inactive peer
+counters are evictable only after their rate window expires; entries with
+outstanding work cannot be evicted. If the bounded peer table is full, a new
+identity is rejected rather than forgetting another peer's unexpired charges.
+
+Configure each adapter's `with_spawn_limits(limits)?` before starting system
+actors/listeners. Limits are finite: zero is invalid except `max_history = 0`,
+which disables history. Tune limits against legitimate workloads before
+deployment. The defaults intentionally reject oversized requests or bursts
+that an older unbounded receiver accepted. The existing 4 MiB protobuf payload
+ceiling still applies separately, before per-runtime field checks.
+
+Built-in routers check `envelope.body.len()` against
+`max_encoded_request_bytes` **before either authorization or routing decodes the
+spawn request**, in both authentication modes. The default retains the existing
+4 MiB ceiling; lower it explicitly to limit transient protobuf decode allocations,
+allowing space for metadata and protobuf overhead as well as arguments.
+`max_args_bytes` is a decoded-field limit, not a pre-decode allocation limit.
+Authenticated routing still decodes once for operation authorization and again
+for dispatch; both decodes are bounded by the encoded-body ceiling. Transport
+buffers and concurrent decoding are not counted as constructor reservations.
+
+Runtime routers reserve shared capacity after authentication/authorization and
+protobuf decoding but **before queuing native spawn work**. Native pool workers,
+synchronous runtime helpers, and registries produced by `remote_registry` share
+the same scope; adding workers does not multiply quotas. Both remote factory
+styles reserve before invoking argument codecs or constructors.
+**Registry configuration order:** `runtime.remote_registry(registry)` replaces
+any spawn scope already installed on that registry; it does not merge or narrow
+its budgets. Set `with_spawn_limits` (or install a shared scope) first, then call
+`remote_registry`. A later `with_spawn_limits` creates a new scope and does not
+update registries already returned. Rebind them with `remote_registry` afterward,
+before use, or they retain independent accounting under the old limits. The
+builder does not track previously exported registries or report this as an error.
+Standalone registries can share an explicit scope:
+
+```rust
+use dactor::{SpawnAdmission, SpawnLimits, TypeRegistry};
+
+let mut limits = SpawnLimits::default();
+limits.max_in_flight = 8;
+limits.max_per_peer_in_flight = 2;
+let admission = SpawnAdmission::new(limits)?;
+let first = TypeRegistry::new().with_spawn_admission(admission.clone());
+let second = TypeRegistry::new().with_spawn_admission(admission.clone());
+assert_eq!(admission.stats().in_flight, 0);
+# let _ = (first, second);
+# Ok::<(), dactor::SerializationError>(())
+```
+
+Independent admission scopes have independent limits; they are not a
+cluster-wide or process-global quota service. If multiple runtimes/listeners
+must share a node budget, install the same scope through
+`spawn_manager_mut().set_spawn_admission(admission.clone())` before startup.
+
+A non-cloneable permit travels with queued work and releases concurrency on
+construction completion, errors, dropped messages and unwinding. Cancelling a
+caller does not refund work still queued or executing: its permit remains
+charged until the native message is removed or processed. Waiting-to-enqueue
+work releases its permit when its future is dropped. Failed constructors still
+consume their start-rate charge until the window expires. Fixed windows permit
+bursts at a window boundary; they are not a smooth pacing algorithm.
+
+Cancellation is adapter-specific. Ractor skips a queued constructor if its
+reply channel is already closed when the handler checks it, including the legacy
+`SpawnManagerMsg::HandleRequest` path (an intentional local behavior change).
+Closure after that check can still race with construction. Kameo and Coerce do
+not perform this explicit closed-reply check: a queued constructor may still run
+after its caller disappears, retaining its permit until processing or message
+drop. Do not rely on cancelling an RPC to cancel construction portably.
+
+Kameo's configured bounded spawn mailbox now uses its native bounded channel.
+Block waits with the permit held; RejectWithError and DropNewest return explicit
+RPC routing errors when full, never a success-shaped response or silent spawn
+drop. Ractor/Coerce native mailbox capacity remains framework-owned; portable
+guarded remote queue bounds come from the shared admission scope. Raw native
+actor references/registration messages remain trusted local capabilities:
+do not expose their unreserved message queues as network ingress.
+
+`spawned_actors()` retains its slice signature but now returns bounded,
+best-effort diagnostic history, **not all past IDs or active actor ownership**.
+History slots are shared across native workers and the synchronous manager.
+At capacity, a manager replaces its own oldest entry; a manager with no slot
+skips recording while other managers hold every slot. Dropping/reconfiguring
+a manager releases its slots. No live-actor quota is inferred from this history:
+routers still discard the constructed box as before, and actual remote actor
+activation is outside this change.
+
+These are admission/count/input limits, not a sandbox for arbitrary application
+callbacks, heap allocation, CPU time, or network buffers before decoding.
+Synchronous constructors cannot be forcibly cancelled. Native/local primitives
+such as `TypeRegistry::create_actor_with_deps` bypass remote admission deliberately.
+Use the guarded `create_remote_actor*` methods for remote input.
+
+Wire schemas, message-type constants and success codecs are unchanged. Quota
+denials use existing routing/serialization/spawn failure channels. The additive
+native ractor `SpawnManagerMsg::HandleAdmittedRequest` variant may require
+updating downstream exhaustive matches on that in-process enum; it is not a new
+wire message. Existing native request constructors and runtime method signatures
+are retained.
+
 ## RPC replies
 
 Wrap the sender's `Transport` with `AuthenticatedTransport` using the same

@@ -48,6 +48,7 @@ pub type FactoryFn =
 /// Also stores [`ErasedActorFactory`] instances for remote actor spawning.
 pub struct TypeRegistry {
     remote_authentication: crate::RemoteAuthentication,
+    spawn_admission: crate::SpawnAdmission,
     /// Message type name → deserializer function.
     deserializers: HashMap<String, DeserializerFn>,
     /// Actor type name → closure-based factory (legacy API).
@@ -61,6 +62,7 @@ impl TypeRegistry {
     pub fn new() -> Self {
         Self {
             remote_authentication: crate::RemoteAuthentication::default(),
+            spawn_admission: crate::SpawnAdmission::default(),
             deserializers: HashMap::new(),
             factories: HashMap::new(),
             actor_factories: HashMap::new(),
@@ -82,6 +84,22 @@ impl TypeRegistry {
     /// Authentication configuration used by remote receive helpers.
     pub fn remote_authentication(&self) -> &crate::RemoteAuthentication {
         &self.remote_authentication
+    }
+
+    /// Share a spawn admission scope before listener startup.
+    pub fn with_spawn_admission(mut self, admission: crate::SpawnAdmission) -> Self {
+        self.set_spawn_admission(admission);
+        self
+    }
+
+    /// Install a shared spawn admission scope before listener startup.
+    pub fn set_spawn_admission(&mut self, admission: crate::SpawnAdmission) {
+        self.spawn_admission = admission;
+    }
+
+    /// Shared construction and diagnostic-history budgets.
+    pub fn spawn_admission(&self) -> &crate::SpawnAdmission {
+        &self.spawn_admission
     }
 
     /// Register a deserializer function for a message type.
@@ -207,29 +225,33 @@ impl TypeRegistry {
         factory(args_bytes)
     }
 
-    /// Authenticated remote admission for closure-based factories.
+    /// Configured authentication and finite resource admission before closure factories.
     pub fn create_remote_actor(
         &self,
         request: &crate::system_actors::SpawnRequest,
         session: Option<&crate::RemoteSession>,
     ) -> Result<Box<dyn Any + Send>, SerializationError> {
-        self.remote_authentication
+        let peer = self
+            .remote_authentication
             .authorize(session, crate::RemotePermission::Spawn(request))
             .map_err(|e| SerializationError::new(e.to_string()))?;
+        let _permit = self.spawn_admission.reserve(request, peer.as_ref())?;
         self.create_actor(&request.type_name, &request.args_bytes)
     }
 
-    /// Authenticated remote admission for factories using locally resolved deps.
-    /// Authorization precedes argument decoding and factory invocation.
+    /// Remote admission for factories using locally resolved deps.
+    /// Authentication, authorization and resource reservation precede argument decoding.
     pub fn create_remote_actor_with_deps(
         &self,
         request: &crate::system_actors::SpawnRequest,
         deps: Box<dyn Any + Send>,
         session: Option<&crate::RemoteSession>,
     ) -> Result<Box<dyn Any + Send>, SerializationError> {
-        self.remote_authentication
+        let peer = self
+            .remote_authentication
             .authorize(session, crate::RemotePermission::Spawn(request))
             .map_err(|e| SerializationError::new(e.to_string()))?;
+        let _permit = self.spawn_admission.reserve(request, peer.as_ref())?;
         self.create_actor_with_deps(&request.type_name, &request.args_bytes, deps)
     }
 
@@ -260,8 +282,9 @@ impl TypeRegistry {
     /// Create an actor using a registered [`ErasedActorFactory`], passing
     /// deps at creation time.
     ///
-    /// This is the preferred API for remote spawn — deps are resolved
-    /// locally on the target node, not serialized from the source.
+    /// This is a trusted local primitive. For incoming remote requests, use
+    /// [`Self::create_remote_actor_with_deps`] to apply authentication and resource
+    /// admission. Deps are resolved locally, not serialized from the source.
     pub fn create_actor_with_deps(
         &self,
         type_name: &str,
