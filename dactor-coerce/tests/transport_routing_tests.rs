@@ -9,6 +9,10 @@ use dactor::remote::{SerializationError, WireEnvelope, WireHeaders};
 use dactor::system_actors::*;
 use dactor::system_router::{RoutingOutcome, SystemMessageRouter};
 
+use dactor::{
+    test_support::conformance::{ConformanceCounter, GetCount},
+    ActorRef,
+};
 use dactor_coerce::CoerceRuntime;
 
 fn spawn_test_authentication(enabled: bool) -> dactor::RemoteAuthentication {
@@ -34,6 +38,132 @@ fn spawn_test_authentication(enabled: bool) -> dactor::RemoteAuthentication {
         .unwrap()
     } else {
         dactor::RemoteAuthentication::default()
+    }
+}
+
+#[tokio::test]
+async fn watch_admission_shares_native_lifecycle_caps_and_session_cleanup() {
+    for authenticated in [false, true] {
+        let mut limits = dactor::WatchLimits::default();
+        limits.max_subscriptions = 2;
+        limits.max_per_target = 1;
+        limits.max_per_peer = 1;
+        let mut runtime = CoerceRuntime::new()
+            .with_watch_limits(limits)
+            .unwrap()
+            .with_remote_authentication(spawn_test_authentication(authenticated))
+            .unwrap();
+        runtime.start_system_actors();
+        let actor = runtime
+            .spawn::<ConformanceCounter>("live", 0)
+            .await
+            .unwrap();
+        let other = runtime
+            .spawn::<ConformanceCounter>("other", 0)
+            .await
+            .unwrap();
+        actor.ask(GetCount, None).unwrap().await.unwrap();
+        other.ask(GetCount, None).unwrap().await.unwrap();
+        let target = actor.id();
+        let watcher = ActorId {
+            node: NodeId("peer".into()),
+            local: 1,
+        };
+        let session = dactor::RemoteSession::new(std::sync::Arc::new(watcher.node.clone()));
+        let envelope = |t: ActorId, w: ActorId| {
+            make_envelope(
+                SYSTEM_MSG_TYPE_WATCH,
+                dactor::proto::encode_watch_request(WatchRequest {
+                    target: t,
+                    watcher: w,
+                }),
+            )
+        };
+        let mut missing = target.clone();
+        missing.local = u64::MAX;
+        assert!(runtime
+            .route_system_envelope_authenticated(envelope(missing, watcher.clone()), &session)
+            .await
+            .is_err());
+        let mut foreign = target.clone();
+        foreign.node = NodeId("elsewhere".into());
+        assert!(runtime
+            .route_system_envelope_authenticated(envelope(foreign, watcher.clone()), &session)
+            .await
+            .is_err());
+        for _ in 0..2 {
+            runtime
+                .route_system_envelope_authenticated(
+                    envelope(target.clone(), watcher.clone()),
+                    &session,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(runtime.watch_manager().subscription_count(), 1);
+        assert!(runtime
+            .try_remote_watch(other.id(), watcher.clone(), Some(&session))
+            .is_err());
+        if authenticated {
+            assert!(runtime
+                .try_remote_watch(
+                    other.id(),
+                    ActorId {
+                        node: NodeId("spoof".into()),
+                        local: 2
+                    },
+                    Some(&session)
+                )
+                .is_err());
+            let b = dactor::RemoteSession::new(std::sync::Arc::new(NodeId("b".into())));
+            runtime
+                .try_remote_watch(
+                    other.id(),
+                    ActorId {
+                        node: NodeId("b".into()),
+                        local: 2,
+                    },
+                    Some(&b),
+                )
+                .unwrap();
+            runtime.remove_watch_session(&b);
+        }
+        runtime.remove_watch_session(&session);
+        assert_eq!(runtime.watch_manager().subscription_count(), 0);
+        assert!(runtime
+            .route_system_envelope_authenticated(
+                envelope(target.clone(), watcher.clone()),
+                &session
+            )
+            .await
+            .is_err());
+        let fresh = dactor::RemoteSession::new(std::sync::Arc::new(watcher.node.clone()));
+        runtime
+            .try_remote_watch(target.clone(), watcher.clone(), Some(&fresh))
+            .unwrap();
+        actor.stop();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runtime.await_stop(&target),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(runtime.watch_manager().subscription_count(), 0);
+        assert!(runtime
+            .try_remote_watch(target.clone(), watcher.clone(), Some(&fresh))
+            .is_err());
+        let notifications = runtime.take_watch_notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].terminated, target);
+        runtime
+            .try_remote_watch(other.id(), watcher.clone(), Some(&fresh))
+            .unwrap();
+        runtime
+            .try_remote_unwatch(&other.id(), &watcher, Some(&fresh))
+            .unwrap();
+        other.stop();
+        runtime.await_stop(&other.id()).await.unwrap();
     }
 }
 
@@ -453,6 +583,12 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
         .is_ok());
     assert!(token.is_cancelled());
     let mut legacy = CoerceRuntime::new();
+    let live_actor = legacy
+        .spawn::<ConformanceCounter>("legacy-watch-target", 0)
+        .await
+        .unwrap();
+    live_actor.ask(GetCount, None).unwrap().await.unwrap();
+    let target = live_actor.id();
     legacy
         .remote_watch(target.clone(), watcher.clone())
         .unwrap();
@@ -562,12 +698,14 @@ async fn na10_coerce_route_spawn_request_unknown_type() {
 #[tokio::test]
 async fn na10_coerce_route_watch_request() {
     let runtime = setup_runtime().await;
+    let live_actor = runtime
+        .spawn::<ConformanceCounter>("watch-target", 0)
+        .await
+        .unwrap();
+    live_actor.ask(GetCount, None).unwrap().await.unwrap();
 
     let request = WatchRequest {
-        target: ActorId {
-            node: NodeId("test-node".into()),
-            local: 1,
-        },
+        target: live_actor.id(),
         watcher: ActorId {
             node: NodeId("remote-node".into()),
             local: 10,
@@ -600,11 +738,13 @@ async fn na10_coerce_route_watch_request() {
 #[tokio::test]
 async fn na10_coerce_route_unwatch_request() {
     let runtime = setup_runtime().await;
+    let live_actor = runtime
+        .spawn::<ConformanceCounter>("watch-target", 0)
+        .await
+        .unwrap();
+    live_actor.ask(GetCount, None).unwrap().await.unwrap();
 
-    let target = ActorId {
-        node: NodeId("test-node".into()),
-        local: 1,
-    };
+    let target = live_actor.id();
     let watcher = ActorId {
         node: NodeId("remote-node".into()),
         local: 10,

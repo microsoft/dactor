@@ -192,6 +192,10 @@ pub struct WatchManagerActor {
 }
 
 impl WatchManagerActor {
+    /// Use the runtime's shared watch lifecycle/admission state.
+    pub fn with_manager(manager: WatchManager) -> Self {
+        Self { manager }
+    }
     /// Create a new `WatchManagerActor`.
     pub fn new() -> Self {
         Self {
@@ -215,6 +219,25 @@ pub struct RemoteWatch {
     pub watcher: ActorId,
 }
 
+/// Fallible trusted-local watch admission against shared live inventory.
+pub struct TryRemoteWatch(pub RemoteWatch);
+
+impl Message for TryRemoteWatch {
+    type Result = Result<(), dactor::SerializationError>;
+}
+
+#[async_trait::async_trait]
+impl Handler<TryRemoteWatch> for WatchManagerActor {
+    async fn handle(
+        &mut self,
+        msg: TryRemoteWatch,
+        _ctx: &mut ActorContext,
+    ) -> Result<(), dactor::SerializationError> {
+        self.manager
+            .try_watch(msg.0.target, msg.0.watcher, None, None)
+    }
+}
+
 impl Message for RemoteWatch {
     type Result = ();
 }
@@ -222,7 +245,9 @@ impl Message for RemoteWatch {
 #[async_trait::async_trait]
 impl Handler<RemoteWatch> for WatchManagerActor {
     async fn handle(&mut self, msg: RemoteWatch, _ctx: &mut ActorContext) {
-        self.manager.watch(msg.target, msg.watcher);
+        if let Err(error) = self.manager.try_watch(msg.target, msg.watcher, None, None) {
+            tracing::warn!(%error, "trusted native watch rejected");
+        }
     }
 }
 

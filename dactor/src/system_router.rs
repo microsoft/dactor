@@ -144,13 +144,23 @@ pub fn authorize_watch(
     watcher: &ActorId,
     unwatch: bool,
 ) -> Result<(), crate::RemoteAuthenticationError> {
+    authorize_watch_with_peer(config, session, target, watcher, unwatch).map(|_| ())
+}
+
+/// Authorize watch operations while retaining identity for shared watch budgets.
+pub fn authorize_watch_with_peer(
+    config: &crate::RemoteAuthentication,
+    session: Option<&crate::RemoteSession>,
+    target: &ActorId,
+    watcher: &ActorId,
+    unwatch: bool,
+) -> Result<Option<crate::VerifiedPeer>, crate::RemoteAuthenticationError> {
     let permission = if unwatch {
         crate::RemotePermission::Unwatch { target, watcher }
     } else {
         crate::RemotePermission::Watch { target, watcher }
     };
-    config.authorize(session, permission)?;
-    Ok(())
+    config.authorize(session, permission)
 }
 
 /// Shared admission for built-in routers, before native manager dispatch.

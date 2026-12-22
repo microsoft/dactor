@@ -498,6 +498,137 @@ updating downstream exhaustive matches on that in-process enum; it is not a new
 wire message. Existing native request constructors and runtime method signatures
 are retained.
 
+## Remote watch admission and lifecycle
+
+Watch admission is independent of authorization mode: Disabled and Audit do not
+make resource or live-target checks advisory. Each adapter's `with_watch_limits`
+must run before starting system actors or spawning any local actor. Defaults are
+1024 UTF-8 bytes for target/watcher/verified-peer node IDs, 1024 global
+subscriptions plus pending termination notifications, 64 subscriptions per
+target, and 256 subscriptions plus pending notifications per verified peer or
+the shared anonymous bucket.
+Zero limits are invalid. For standalone trusted integrations:
+
+```rust
+use dactor::{WatchLimits, WatchManager};
+let mut limits = WatchLimits::default();
+limits.max_subscriptions = 128;
+limits.max_per_target = 16;
+let watches = WatchManager::with_limits(limits)?;
+let shared = watches.clone();
+assert_eq!(shared.subscription_count(), 0);
+# Ok::<(), dactor::SerializationError>(())
+```
+
+Built-in remote routers and `try_remote_watch` require an actual local target
+registered after successful native actor startup. A plausible node ID, fabricated
+actor number, constructed-but-unactivated remote spawn result, or historical ID
+is not live inventory. Local actors returned before asynchronous startup finishes
+can temporarily reject watches; wait for application readiness before subscribing.
+No nonexistent-target tombstones are retained.
+
+For example, use a handler reply as a startup barrier, not a sleep or the spawn
+return alone. Here `Ready` is an application query handled only after `on_start`
+has completed (if background initialization continues, it must also await that):
+
+```rust,ignore
+use dactor::ActorRef;
+let mut runtime = dactor_kameo::KameoRuntime::new();
+let worker = runtime.spawn::<Worker>("worker", ()).await?;
+worker.ask(Ready, None)?.await?; // Handler runs after native startup registration.
+runtime.remote_watch(worker.id(), remote_watcher)?;
+```
+
+For an authenticated listener, use `try_remote_watch(..., Some(&session))` with
+verified transport evidence instead. A readiness reply does not prevent a later
+termination race; handle watch rejection normally.
+
+Live registration, subscription admission, limits and target termination share
+one lock. A racing watch either fails or is admitted before termination and
+removed with a notification. Duplicate target/watcher subscriptions from the same
+owner and connection are idempotent without consuming another slot. A duplicate
+from a different connection is rejected rather than silently transferring cleanup
+ownership. Per-peer accounting uses only verified identities; changing claimed
+watcher IDs cannot split the shared anonymous budget. Authentication enables
+peer isolation, but global budgets remain shared and an anonymous caller can
+exhaust the anonymous bucket for all other anonymous callers.
+Queued termination notifications retain the original owner's charge until
+drained, explicitly delivered through `notify_terminated`, or removed by session/
+watcher cleanup. A peer cannot repeatedly terminate targets to free its own
+budget while filling global pending storage. Four peers can still collectively
+exhaust the default 1024 global slots using their 256 each; per-peer limits are
+caps, not guaranteed capacity reservations for other peers.
+
+Admission uses cached total and per-owner counts, without scanning subscriptions
+under the shared lock. Owner counters exist only while that owner retains active
+subscriptions or pending notifications. Cleanup rebuilds counts from retained
+state under the same lock; it is linear in retained state, so very large limits
+can still increase cleanup latency.
+
+Routers acknowledge only after shared admission/removal succeeds, using existing
+routing errors for rejection. They mutate the shared receiver state directly;
+there is no remote watch mailbox queue that can report success before admission
+or silently lose cleanup under overflow. Native managers and synchronous helpers
+share the same state and limits. Trusted raw native fire-and-forget watch messages
+retain their signatures, enforce live-target/anonymous bounds and log rejection;
+use ractor's new `TryWatch` or Kameo/Coerce `TryRemoteWatch` messages for an explicit
+local result. Raw native handles and `WatchManager::watch`/`unwatch` are trusted
+local capabilities, not authenticated remote ingress. The legacy void core
+`watch` remains a bounded local compatibility primitive without live validation.
+It now emits a fixed warning with the rejection reason rather than silently
+discarding additions (observing this requires a tracing subscriber). Existing
+void signatures remain unchanged. Prefer fallible `try_watch_local` to handle
+local rejection directly; remote input must use live-validated `try_watch`.
+
+Native actor state owns a non-cloneable live-target guard, not actor references.
+Shutdown invalidates admission and removes subscriptions before user `on_stop`
+and stop-waiter completion. State destruction/unwinding also drops the guard.
+Termination also removes subscriptions where that local actor was the watcher.
+The runtime's existing local `ChildTerminated` delivery is unchanged; remote
+notifications are queued separately. **Transport integrations must drain
+`take_watch_notifications()` and deliver them**, handling send failure/retry
+outside the manager. Pending notifications occupy global and owner capacity until drained,
+so a stalled consumer causes explicit new-watch rejection, not silent loss or
+unbounded notification storage. Once drained, reliable delivery is the transport's
+responsibility. The old `notify_terminated` remains an explicit trusted hook for
+integrations that deliver its returned notifications; it also drains undelivered
+native notifications for that target once, avoiding duplicate delivery.
+
+At connection teardown, trusted transport code must call
+`remove_watch_session(&session)`. Use the same `RemoteSession` (or its clones) for
+all messages on a connection; creating one per message defeats connection cleanup
+and causes duplicate-watch rejection. Removal clears that connection's active and
+pending subscriptions and marks all session clones closed for further watch
+admission, including a racing request. A new real connection needs a new session.
+This is out-of-band connection identity, **not authentication** when verification
+is disabled. Legacy calls without a session cannot get connection cleanup and
+depend on unwatch/target termination. Session cleanup does not close the transport
+or change authentication/authorization settings for unrelated operations.
+
+Unwatch requires no live target or spare capacity and is idempotent; verified
+subscriptions cannot be removed by a different verified/anonymous caller.
+Without authentication, unwatch does not prove individual watcher ownership.
+Configured authorization still applies before remote mutation.
+
+If the watch-state mutex is poisoned, the next access emits an error and rebuilds
+cached accounting from retained records, but **permanently disables new watch
+admission and live-target registration across every clone**. Cleanup and draining
+remain available. Replace/restart the affected runtime; clearing the poison marker
+internally does not restore admission. This avoids trusting a partial update;
+notifications already lost by a panic cannot be reconstructed or promised
+delivered. No application constructors or handlers run under this lock.
+
+Compatibility: wire schemas, watch/unwatch encoding, acknowledgement codecs and
+existing runtime signatures are unchanged. Rejecting nonexistent targets, finite
+caps, connection-bound duplicate ownership and native/synchronous shared state
+are intentional behavior corrections, including with authentication disabled.
+The additive ractor `WatchManagerMsg::Configure` and `WatchManagerMsg::TryWatch`
+variants require exhaustive downstream matches to be updated; this remains a
+Rust source break, not a wire change. `WatchManager` clones now share state, not copies.
+The trusted live inventory scales with actual local actors, not remote claims;
+these limits do not bound arbitrary application heap/CPU, transport buffers,
+unbounded trusted local queues, or reliable delivery after notifications drain.
+
 ## RPC replies
 
 Wrap the sender's `Transport` with `AuthenticatedTransport` using the same

@@ -18,7 +18,7 @@
 //! values used by the transport router to dispatch incoming envelopes to the
 //! correct system actor mailbox. See [`system_router`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::node::{ActorId, NodeId};
 use crate::remote::SerializationError;
@@ -250,67 +250,7 @@ pub struct WatchNotification {
 /// Tracks which remote actors are watching which local actors. When a
 /// local actor terminates, the WatchManager sends a [`WatchNotification`]
 /// to the watcher's node.
-pub struct WatchManager {
-    /// target ActorId → set of watcher ActorIds (watchers from remote nodes).
-    watchers: HashMap<ActorId, HashSet<ActorId>>,
-}
-
-impl WatchManager {
-    /// Create a new empty WatchManager.
-    pub fn new() -> Self {
-        Self {
-            watchers: HashMap::new(),
-        }
-    }
-
-    /// Register a watch: `watcher` wants to know when `target` terminates.
-    pub fn watch(&mut self, target: ActorId, watcher: ActorId) {
-        self.watchers.entry(target).or_default().insert(watcher);
-    }
-
-    /// Remove a watch subscription.
-    pub fn unwatch(&mut self, target: &ActorId, watcher: &ActorId) {
-        if let Some(set) = self.watchers.get_mut(target) {
-            set.remove(watcher);
-            if set.is_empty() {
-                self.watchers.remove(target);
-            }
-        }
-    }
-
-    /// Called when a local actor terminates. Returns notifications for all
-    /// remote watchers of this actor.
-    pub fn on_terminated(&mut self, terminated: &ActorId) -> Vec<WatchNotification> {
-        self.watchers
-            .remove(terminated)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|watcher| WatchNotification {
-                terminated: terminated.clone(),
-                watcher,
-            })
-            .collect()
-    }
-
-    /// Get all watchers for a given actor.
-    pub fn watchers_of(&self, target: &ActorId) -> Vec<ActorId> {
-        self.watchers
-            .get(target)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Number of watched actors.
-    pub fn watched_count(&self) -> usize {
-        self.watchers.len()
-    }
-}
-
-impl Default for WatchManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use crate::watch_admission::WatchManager;
 
 // ---------------------------------------------------------------------------
 // CancelManager

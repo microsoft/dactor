@@ -84,6 +84,9 @@ pub mod system_actors;
 pub mod system_router;
 /// Rate limiting for actors.
 pub mod throttle;
+/// Shared remote watch admission and lifecycle state.
+pub mod watch_admission;
+pub use watch_admission::{WatchLimits, WatchTarget};
 /// Timer scheduling (send_after, send_interval).
 pub mod timer;
 /// Abstract transport for remote actor communication.

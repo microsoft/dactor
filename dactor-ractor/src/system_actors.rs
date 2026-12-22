@@ -163,6 +163,14 @@ impl ractor::Actor for SpawnManagerActor {
 
 /// Message enum for the WatchManager actor.
 pub enum WatchManagerMsg {
+    /// Install receiver-owned shared lifecycle/admission state before use.
+    Configure { manager: WatchManager },
+    /// Fallible trusted-local admission against shared live inventory.
+    TryWatch {
+        target: ActorId,
+        watcher: ActorId,
+        reply: oneshot::Sender<Result<(), dactor::SerializationError>>,
+    },
     /// Register a remote watch.
     Watch { target: ActorId, watcher: ActorId },
     /// Remove a remote watch.
@@ -199,8 +207,20 @@ impl ractor::Actor for WatchManagerActor {
         state: &mut Self::State,
     ) -> Result<(), ractor::ActorProcessingErr> {
         match message {
+            WatchManagerMsg::Configure { manager } => {
+                *state = manager;
+            }
+            WatchManagerMsg::TryWatch {
+                target,
+                watcher,
+                reply,
+            } => {
+                let _ = reply.send(state.try_watch(target, watcher, None, None));
+            }
             WatchManagerMsg::Watch { target, watcher } => {
-                state.watch(target, watcher);
+                if let Err(error) = state.try_watch(target, watcher, None, None) {
+                    tracing::warn!(%error, "trusted native watch rejected");
+                }
             }
             WatchManagerMsg::Unwatch { target, watcher } => {
                 state.unwatch(&target, &watcher);
