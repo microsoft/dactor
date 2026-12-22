@@ -1,7 +1,7 @@
 //! Shared watch admission, live-target inventory and bounded termination delivery.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::system_actors::WatchNotification;
 use crate::{ActorId, NodeId, RemoteSession, SerializationError, VerifiedPeer};
@@ -16,7 +16,7 @@ pub struct WatchLimits {
     pub max_subscriptions: usize,
     /// Maximum subscriptions for one target.
     pub max_per_target: usize,
-    /// Maximum subscriptions for one verified peer or the shared anonymous bucket.
+    /// Maximum subscriptions plus pending notifications per verified peer/anonymous bucket.
     pub max_per_peer: usize,
 }
 
@@ -38,6 +38,7 @@ struct Subscription {
 
 struct Pending {
     notification: WatchNotification,
+    peer: Option<NodeId>,
     session: Option<RemoteSession>,
 }
 
@@ -45,6 +46,33 @@ struct State {
     live: HashSet<ActorId>,
     watchers: HashMap<ActorId, HashMap<ActorId, Subscription>>,
     pending: Vec<Pending>,
+    owners: HashMap<Option<NodeId>, usize>,
+    subscriptions: usize,
+    failed: bool,
+}
+
+impl State {
+    fn recount(&mut self) {
+        self.owners.clear();
+        self.subscriptions = 0;
+        for subscription in self.watchers.values().flat_map(HashMap::values) {
+            *self.owners.entry(subscription.peer.clone()).or_default() += 1;
+            self.subscriptions += 1;
+        }
+        for pending in &self.pending {
+            *self.owners.entry(pending.peer.clone()).or_default() += 1;
+        }
+    }
+
+    fn check_healthy(&self) -> Result<(), SerializationError> {
+        if self.failed {
+            Err(SerializationError::new(
+                "watch admission unavailable after state panic",
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Cloneable receiver-owned watch state shared by native and synchronous paths.
@@ -87,6 +115,9 @@ impl WatchManager {
                 live: HashSet::new(),
                 watchers: HashMap::new(),
                 pending: Vec::new(),
+                owners: HashMap::new(),
+                subscriptions: 0,
+                failed: false,
             })),
         })
     }
@@ -94,6 +125,20 @@ impl WatchManager {
     /// Inspect the limits installed on this scope.
     pub fn limits(&self) -> &WatchLimits {
         &self.limits
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                state.failed = true;
+                state.recount();
+                self.state.clear_poison();
+                tracing::error!("watch state poisoned; new admission disabled; replace runtime");
+                state
+            }
+        }
     }
 
     fn check_ids(&self, target: &ActorId, watcher: &ActorId) -> Result<(), SerializationError> {
@@ -114,7 +159,8 @@ impl WatchManager {
     /// state, not an actor reference. Dropping it atomically removes liveness and
     /// subscriptions, including on unwind or native state destruction.
     pub fn register_live_target(&self, target: ActorId) -> Result<WatchTarget, SerializationError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock();
+        state.check_healthy()?;
         if !state.live.insert(target.clone()) {
             return Err(SerializationError::new("watch target already registered"));
         }
@@ -141,7 +187,8 @@ impl WatchManager {
             ));
         }
         let owner = peer.map(|p| p.node_id().clone());
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock();
+        state.check_healthy()?;
         if session.is_some_and(RemoteSession::is_closed) {
             return Err(SerializationError::new("watch session is closed"));
         }
@@ -162,14 +209,8 @@ impl WatchManager {
                 ))
             };
         }
-        let subscriptions: usize = state.watchers.values().map(HashMap::len).sum();
-        let owned = state
-            .watchers
-            .values()
-            .flat_map(HashMap::values)
-            .filter(|s| s.peer == owner)
-            .count();
-        if subscriptions + state.pending.len() >= self.limits.max_subscriptions
+        let owned = state.owners.get(&owner).copied().unwrap_or(0);
+        if state.subscriptions + state.pending.len() >= self.limits.max_subscriptions
             || state.watchers.get(&target).map_or(0, HashMap::len) >= self.limits.max_per_target
             || owned >= self.limits.max_per_peer
         {
@@ -177,6 +218,8 @@ impl WatchManager {
                 "watch subscription capacity exhausted",
             ));
         }
+        *state.owners.entry(owner.clone()).or_default() += 1;
+        state.subscriptions += 1;
         state.watchers.entry(target).or_default().insert(
             watcher,
             Subscription {
@@ -195,7 +238,7 @@ impl WatchManager {
         peer: Option<&VerifiedPeer>,
     ) -> Result<(), SerializationError> {
         self.check_ids(target, watcher)?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock();
         if let Some(existing) = state.watchers.get(target).and_then(|s| s.get(watcher)) {
             if existing.peer.as_ref() != peer.map(VerifiedPeer::node_id) {
                 return Err(SerializationError::new(
@@ -208,38 +251,49 @@ impl WatchManager {
     }
 
     /// Trusted local compatibility primitive; finite caps, without live validation.
-    /// Rejected additions are not recorded. Remote code must use `try_watch`.
+    /// Rejected additions emit a warning. Prefer `try_watch_local` for a result.
+    /// Remote code must use `try_watch`.
     pub fn watch(&mut self, target: ActorId, watcher: ActorId) {
-        if self.check_ids(&target, &watcher).is_err() {
-            return;
+        if let Err(error) = self.try_watch_local(target, watcher) {
+            tracing::warn!(%error, "trusted local watch rejected");
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// Fallible trusted-local compatibility admission, without live validation.
+    /// Uses the shared anonymous budget; not suitable for remote input.
+    pub fn try_watch_local(
+        &self,
+        target: ActorId,
+        watcher: ActorId,
+    ) -> Result<(), SerializationError> {
+        self.check_ids(&target, &watcher)?;
+        let mut state = self.lock();
+        state.check_healthy()?;
         if state
             .watchers
             .get(&target)
             .is_some_and(|s| s.contains_key(&watcher))
         {
-            return;
+            return Ok(());
         }
-        let count: usize = state.watchers.values().map(HashMap::len).sum();
-        let anonymous = state
-            .watchers
-            .values()
-            .flat_map(HashMap::values)
-            .filter(|s| s.peer.is_none())
-            .count();
-        if count + state.pending.len() < self.limits.max_subscriptions
-            && state.watchers.get(&target).map_or(0, HashMap::len) < self.limits.max_per_target
-            && anonymous < self.limits.max_per_peer
+        if state.subscriptions + state.pending.len() >= self.limits.max_subscriptions
+            || state.watchers.get(&target).map_or(0, HashMap::len) >= self.limits.max_per_target
+            || state.owners.get(&None).copied().unwrap_or(0) >= self.limits.max_per_peer
         {
-            state.watchers.entry(target).or_default().insert(
-                watcher,
-                Subscription {
-                    peer: None,
-                    session: None,
-                },
-            );
+            return Err(SerializationError::new(
+                "watch subscription capacity exhausted",
+            ));
         }
+        *state.owners.entry(None).or_default() += 1;
+        state.subscriptions += 1;
+        state.watchers.entry(target).or_default().insert(
+            watcher,
+            Subscription {
+                peer: None,
+                session: None,
+            },
+        );
+        Ok(())
     }
 
     fn remove(state: &mut State, target: &ActorId, watcher: &ActorId) {
@@ -248,16 +302,13 @@ impl WatchManager {
             if set.is_empty() {
                 state.watchers.remove(target);
             }
+            state.recount();
         }
     }
 
     /// Trusted local compatibility removal.
     pub fn unwatch(&mut self, target: &ActorId, watcher: &ActorId) {
-        Self::remove(
-            &mut self.state.lock().unwrap_or_else(|e| e.into_inner()),
-            target,
-            watcher,
-        );
+        Self::remove(&mut self.lock(), target, watcher);
     }
 
     fn terminate(state: &mut State, target: &ActorId) -> Vec<Pending> {
@@ -278,13 +329,14 @@ impl WatchManager {
                     watcher,
                 },
                 session: subscription.session,
+                peer: subscription.peer,
             })
             .collect()
     }
 
     /// Explicit trusted lifecycle notification; also invalidates live admission.
     pub fn on_terminated(&mut self, target: &ActorId) -> Vec<WatchNotification> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock();
         let mut notifications: Vec<_> = Self::terminate(&mut state, target)
             .into_iter()
             .map(|p| p.notification)
@@ -298,18 +350,19 @@ impl WatchManager {
             }
         }
         state.pending = retained;
+        state.recount();
         notifications
     }
 
     /// Drain automatically generated notifications for transport delivery.
     ///
-    /// Pending notifications consume global capacity until drained, preventing
+    /// Pending notifications consume global and owner capacity until drained, preventing
     /// silent loss or unbounded growth if the transport stops delivering them.
     pub fn take_notifications(&self) -> Vec<WatchNotification> {
-        std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).pending)
-            .into_iter()
-            .map(|p| p.notification)
-            .collect()
+        let mut state = self.lock();
+        let pending = std::mem::take(&mut state.pending);
+        state.recount();
+        pending.into_iter().map(|p| p.notification).collect()
     }
 
     /// Trusted transport disconnect hook; clones share the closed marker.
@@ -317,7 +370,7 @@ impl WatchManager {
     /// Removal and admission serialize on this scope's lock. Connection identity
     /// is opaque evidence, not authentication or a claimed watcher node ID.
     pub fn remove_session(&self, session: &RemoteSession) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock();
         session.close();
         for watchers in state.watchers.values_mut() {
             watchers.retain(|_, s| {
@@ -332,13 +385,12 @@ impl WatchManager {
                 .as_ref()
                 .is_some_and(|a| a.same_connection(session))
         });
+        state.recount();
     }
 
     /// Return current watchers for a target.
     pub fn watchers_of(&self, target: &ActorId) -> Vec<ActorId> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock()
             .watchers
             .get(target)
             .map(|s| s.keys().cloned().collect())
@@ -347,22 +399,12 @@ impl WatchManager {
 
     /// Number of targets with subscriptions.
     pub fn watched_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .watchers
-            .len()
+        self.lock().watchers.len()
     }
 
     /// Current subscriptions, excluding queued termination notifications.
     pub fn subscription_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .watchers
-            .values()
-            .map(HashMap::len)
-            .sum()
+        self.lock().subscriptions
     }
 }
 
@@ -374,9 +416,10 @@ pub struct WatchTarget {
 
 impl Drop for WatchTarget {
     fn drop(&mut self) {
-        let mut state = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.manager.lock();
         let notifications = WatchManager::terminate(&mut state, &self.target);
         state.pending.extend(notifications);
+        state.recount();
     }
 }
 
@@ -429,6 +472,9 @@ mod tests {
         assert_eq!(manager.subscription_count(), 0);
         assert!(manager
             .try_watch(target.clone(), watcher.clone(), None, None)
+            .is_err());
+        assert!(manager
+            .try_watch(second.clone(), watcher.clone(), None, None)
             .is_err());
         let notifications = manager.take_notifications();
         assert_eq!(notifications.len(), 1);
@@ -577,5 +623,132 @@ mod tests {
             ..WatchLimits::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn pending_notifications_hold_owner_capacity_until_drain_or_disconnect() {
+        struct Verifier;
+        impl crate::RemotePeerVerifier for Verifier {
+            fn verify(
+                &self,
+                session: &RemoteSession,
+            ) -> Result<NodeId, crate::RemoteAuthenticationError> {
+                Ok(session.evidence::<NodeId>().unwrap().clone())
+            }
+        }
+        let auth = crate::RemoteAuthentication::new(
+            true,
+            Some(Arc::new(Verifier)),
+            Some(Arc::new(crate::AllowAuthenticatedPeers)),
+        )
+        .unwrap();
+        let a = RemoteSession::new(Arc::new(NodeId("a".into())));
+        let b = RemoteSession::new(Arc::new(NodeId("b".into())));
+        let pa = auth
+            .authorize(Some(&a), crate::RemotePermission::Cancel("test"))
+            .unwrap()
+            .unwrap();
+        let pb = auth
+            .authorize(Some(&b), crate::RemotePermission::Cancel("test"))
+            .unwrap()
+            .unwrap();
+        let mut manager = WatchManager::with_limits(WatchLimits {
+            max_subscriptions: 3,
+            max_per_peer: 1,
+            ..WatchLimits::default()
+        })
+        .unwrap();
+        let first = id("local", 1);
+        let second = id("local", 2);
+        let guard = manager.register_live_target(first.clone()).unwrap();
+        let next = manager.register_live_target(second.clone()).unwrap();
+        manager
+            .try_watch(first, id("a", 1), Some(&pa), Some(&a))
+            .unwrap();
+        drop(guard);
+        assert!(manager
+            .try_watch(second.clone(), id("a", 2), Some(&pa), Some(&a))
+            .is_err());
+        manager
+            .try_watch(second.clone(), id("b", 1), Some(&pb), Some(&b))
+            .unwrap();
+        assert_eq!(manager.take_notifications().len(), 1);
+        manager
+            .try_watch(second.clone(), id("a", 2), Some(&pa), Some(&a))
+            .unwrap();
+        manager
+            .try_unwatch(&second, &id("a", 2), Some(&pa))
+            .unwrap();
+        assert!(!manager
+            .lock()
+            .owners
+            .contains_key(&Some(NodeId("a".into()))));
+        manager
+            .try_watch(second.clone(), id("a", 2), Some(&pa), Some(&a))
+            .unwrap();
+        drop(next);
+        manager.remove_session(&a);
+        assert!(!manager
+            .lock()
+            .owners
+            .contains_key(&Some(NodeId("a".into()))));
+        assert_eq!(manager.on_terminated(&second).len(), 1);
+        assert!(manager.lock().owners.is_empty());
+    }
+
+    #[test]
+    fn fallible_local_compatibility_reports_caps_without_requiring_liveness() {
+        let mut manager = WatchManager::with_limits(WatchLimits {
+            max_per_peer: 1,
+            ..WatchLimits::default()
+        })
+        .unwrap();
+        let target = id("local", 1);
+        manager
+            .try_watch_local(target.clone(), id("remote", 1))
+            .unwrap();
+        manager
+            .try_watch_local(target.clone(), id("remote", 1))
+            .unwrap();
+        assert!(manager
+            .try_watch_local(target.clone(), id("remote", 2))
+            .is_err());
+        manager.watch(target.clone(), id("remote", 2));
+        assert_eq!(manager.subscription_count(), 1);
+        manager.unwatch(&target, &id("remote", 1));
+        assert!(manager.lock().owners.is_empty());
+        manager.try_watch_local(target, id("remote", 2)).unwrap();
+    }
+
+    #[test]
+    fn poisoned_state_rebuilds_accounting_but_disables_admission_across_clones() {
+        let mut manager = WatchManager::new();
+        let target = id("local", 1);
+        let guard = manager.register_live_target(target.clone()).unwrap();
+        manager
+            .try_watch(target.clone(), id("remote", 1), None, None)
+            .unwrap();
+        let clone = manager.clone();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = manager.state.lock().unwrap();
+            state.subscriptions = usize::MAX;
+            state.owners.clear();
+            panic!("simulated partial watch update");
+        }));
+        assert!(panic.is_err());
+        let error = clone
+            .try_watch(target.clone(), id("remote", 2), None, None)
+            .unwrap_err();
+        assert!(error.message.contains("unavailable after state panic"));
+        assert_eq!(manager.subscription_count(), 1);
+        assert!(manager
+            .try_watch_local(target.clone(), id("remote", 2))
+            .is_err());
+        assert!(manager.register_live_target(id("local", 2)).is_err());
+        drop(guard);
+        assert_eq!(manager.on_terminated(&target).len(), 1);
+        assert_eq!(manager.subscription_count(), 0);
+        assert!(manager.lock().owners.is_empty());
+        assert!(manager.lock().failed);
     }
 }
