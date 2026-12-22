@@ -128,7 +128,9 @@ async fn watch_admission_shares_native_lifecycle_caps_and_session_cleanup() {
                 .unwrap();
             runtime.remove_watch_session(&b);
         }
-        runtime.remove_watch_session(&session);
+        runtime
+            .confirm_peer_disconnected(&watcher.node, &session)
+            .unwrap();
         assert_eq!(runtime.watch_manager().subscription_count(), 0);
         assert!(runtime
             .route_system_envelope_authenticated(
@@ -553,6 +555,10 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
         .create_remote_actor_with_deps(&deps_request, Box::new(()), Some(&denied))
         .is_ok());
     assert_eq!(deps_calls.load(Ordering::Relaxed), 2);
+    runtime
+        .node_directory()
+        .configure_peer(NodeId("audited-peer".into()), None)
+        .unwrap();
     let e = make_envelope(
         SYSTEM_MSG_TYPE_CONNECT_PEER,
         dactor::proto::encode_connect_peer(&NodeId("audited-peer".into()), None),
@@ -567,6 +573,14 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
     runtime
         .try_connect_peer(NodeId("audited-peer".into()), None, Some(&session))
         .unwrap();
+    assert!(!runtime.is_peer_connected(&NodeId("audited-peer".into())));
+    let target = runtime
+        .node_directory()
+        .connection_target(&NodeId("audited-peer".into()))
+        .unwrap();
+    assert!(runtime.confirm_peer_connected(&target, &session).is_err());
+    let actual = dactor::RemoteSession::new(Arc::new(NodeId("audited-peer".into())));
+    runtime.confirm_peer_connected(&target, &actual).unwrap();
     assert!(runtime.is_peer_connected(&NodeId("audited-peer".into())));
     assert!(runtime.connect_peer(NodeId("legacy".into()), None).is_err());
     config
@@ -604,9 +618,23 @@ async fn required_authentication_gates_native_and_legacy_ingress() {
         .remote_watch(target.clone(), watcher.clone())
         .unwrap();
     legacy.remote_unwatch(&target, &watcher).unwrap();
+    legacy
+        .node_directory()
+        .configure_peer(NodeId("peer".into()), None)
+        .unwrap();
     legacy.connect_peer(NodeId("peer".into()), None).unwrap();
+    assert!(!legacy.is_peer_connected(&NodeId("peer".into())));
+    let target = legacy
+        .node_directory()
+        .connection_target(&NodeId("peer".into()))
+        .unwrap();
+    let connection = dactor::RemoteSession::new(Arc::new(()));
+    legacy.confirm_peer_connected(&target, &connection).unwrap();
     assert!(legacy.is_peer_connected(&NodeId("peer".into())));
-    legacy.disconnect_peer(&NodeId("peer".into())).unwrap();
+    assert!(legacy.disconnect_peer(&NodeId("peer".into())).is_err());
+    legacy
+        .confirm_peer_disconnected(&NodeId("peer".into()), &connection)
+        .unwrap();
     assert!(!legacy.is_peer_connected(&NodeId("peer".into())));
 }
 
@@ -871,7 +899,51 @@ async fn na10_route_cancel_acknowledged() {
 
 #[tokio::test]
 async fn na10_route_connect_disconnect_peer() {
-    let runtime = setup_runtime().await;
+    let mut runtime = setup_runtime().await;
+    use dactor::ClusterEvents;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    runtime
+        .cluster_events()
+        .subscribe(Box::new(move |event| captured.lock().unwrap().push(event)))
+        .unwrap();
+    let node = NodeId("peer-node-1".into());
+    let directory = runtime.node_directory();
+    let advertisement = |address| {
+        make_envelope(
+            SYSTEM_MSG_TYPE_CONNECT_PEER,
+            dactor::proto::encode_connect_peer(&node, address),
+        )
+    };
+    assert!(runtime
+        .route_system_envelope(advertisement(Some("10.0.0.1:4697")))
+        .await
+        .is_err());
+    assert_eq!(directory.peer_count(), 0);
+    struct Advertisements;
+    impl dactor::PeerDirectoryPolicy for Advertisements {
+        fn allows_advertisement(
+            &self,
+            _: Option<&dactor::VerifiedPeer>,
+            _: &NodeId,
+            _: Option<&dactor::PeerEndpoint>,
+        ) -> bool {
+            true
+        }
+    }
+    runtime
+        .node_directory_mut()
+        .set_policy(std::sync::Arc::new(Advertisements))
+        .unwrap();
+    runtime
+        .route_system_envelope(advertisement(Some("10.0.0.1:4697")))
+        .await
+        .unwrap();
+    let directory = runtime.node_directory();
+    assert!(!directory.is_connected(&node));
+    directory
+        .configure_peer(node.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
 
     // Connect peer
     let body =
@@ -896,16 +968,46 @@ async fn na10_route_connect_disconnect_peer() {
         )
         .unwrap();
     let connected = rx.await.unwrap();
-    assert!(connected);
+    assert!(!connected);
+    assert!(!runtime.is_peer_connected(&node));
+    assert!(events.lock().unwrap().is_empty());
+    let target = directory.connection_target(&node).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    runtime.confirm_peer_connected(&target, &session).unwrap();
+    runtime.confirm_peer_connected(&target, &session).unwrap();
+    assert_eq!(events.lock().unwrap().len(), 1);
+    assert!(runtime.is_peer_connected(&node));
+    assert!(!directory.is_authenticated(&node));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    refs.node_directory
+        .cast(
+            dactor_ractor::system_actors::NodeDirectoryMsg::IsConnected {
+                peer_id: node.clone(),
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(
+        rx.await.unwrap(),
+        "native actor must see synchronous confirmation"
+    );
+    assert!(runtime
+        .route_system_envelope(advertisement(Some("127.0.0.1:1")))
+        .await
+        .is_err());
+    assert_eq!(
+        directory.get_peer(&node).unwrap().address.as_deref(),
+        Some("10.0.0.1:4697")
+    );
 
     // Disconnect peer
     let body = dactor::proto::encode_disconnect_peer(&NodeId("peer-node-1".into()));
     let envelope = make_envelope(SYSTEM_MSG_TYPE_DISCONNECT_PEER, body);
-    let outcome = runtime
-        .route_system_envelope(envelope)
-        .await
-        .expect("routing should succeed");
-    assert!(matches!(outcome, RoutingOutcome::Acknowledged));
+    assert!(runtime.route_system_envelope(envelope).await.is_err());
+    assert!(runtime.is_peer_connected(&node));
+    runtime.confirm_peer_disconnected(&node, &session).unwrap();
+    runtime.confirm_peer_disconnected(&node, &session).unwrap();
+    assert_eq!(events.lock().unwrap().len(), 2);
 
     // Verify peer was disconnected
     let (tx, rx) = tokio::sync::oneshot::channel();

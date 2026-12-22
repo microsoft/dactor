@@ -306,12 +306,20 @@ impl ractor::Actor for CancelManagerActor {
 
 /// Message enum for the NodeDirectory actor.
 pub enum NodeDirectoryMsg {
-    /// Register a peer node as connected.
+    /// Install runtime-owned shared endpoint authority and peer state before use.
+    Configure { directory: NodeDirectory },
+    /// Fallible local advertisement, not connection confirmation.
+    TryConnectPeer {
+        peer_id: NodeId,
+        address: Option<String>,
+        reply: oneshot::Sender<Result<(), dactor::SerializationError>>,
+    },
+    /// Advertise a peer under receiver policy; logs rejection, never confirms a connection.
     ConnectPeer {
         peer_id: NodeId,
         address: Option<String>,
     },
-    /// Mark a peer as disconnected.
+    /// Request receiver-policy-controlled administrative invalidation.
     DisconnectPeer { peer_id: NodeId },
     /// Check if a peer is connected.
     IsConnected {
@@ -352,18 +360,25 @@ impl ractor::Actor for NodeDirectoryActor {
         state: &mut Self::State,
     ) -> Result<(), ractor::ActorProcessingErr> {
         match message {
+            NodeDirectoryMsg::Configure { directory } => {
+                *state = directory;
+            }
+            NodeDirectoryMsg::TryConnectPeer {
+                peer_id,
+                address,
+                reply,
+            } => {
+                let _ = reply.send(state.advertise(peer_id, address, None));
+            }
             NodeDirectoryMsg::ConnectPeer { peer_id, address } => {
-                if let Some(existing) = state.get_peer(&peer_id) {
-                    let resolved = address.or_else(|| existing.address.clone());
-                    state.remove_peer(&peer_id);
-                    state.add_peer(peer_id.clone(), resolved);
-                } else {
-                    state.add_peer(peer_id.clone(), address);
+                if let Err(error) = state.advertise(peer_id, address, None) {
+                    tracing::warn!(%error, "native peer advertisement rejected");
                 }
-                state.set_status(&peer_id, PeerStatus::Connected);
             }
             NodeDirectoryMsg::DisconnectPeer { peer_id } => {
-                state.set_status(&peer_id, PeerStatus::Disconnected);
+                if let Err(error) = state.request_disconnect(&peer_id, None) {
+                    tracing::warn!(%error, "native peer disconnect rejected");
+                }
             }
             NodeDirectoryMsg::IsConnected { peer_id, reply } => {
                 let _ = reply.send(state.is_connected(&peer_id));
@@ -375,7 +390,7 @@ impl ractor::Actor for NodeDirectoryActor {
                 let _ = reply.send(state.connected_count());
             }
             NodeDirectoryMsg::GetPeerInfo { peer_id, reply } => {
-                let _ = reply.send(state.get_peer(&peer_id).cloned());
+                let _ = reply.send(state.get_peer(&peer_id));
             }
         }
         Ok(())

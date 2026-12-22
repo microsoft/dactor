@@ -36,8 +36,8 @@ use dactor::stream::{
 };
 use dactor::supervision::ChildTerminated;
 use dactor::system_actors::{
-    CancelManager, CancelResponse, NodeDirectory, PeerStatus, SpawnManager, SpawnRequest,
-    SpawnResponse, WatchManager, WatchNotification,
+    CancelManager, CancelResponse, NodeDirectory, SpawnManager, SpawnRequest, SpawnResponse,
+    WatchManager, WatchNotification,
 };
 use dactor::type_registry::TypeRegistry;
 
@@ -1117,6 +1117,10 @@ impl KameoRuntime {
         let cancel_mgr_ref =
             CancelManagerActor::spawn_with_mailbox((), kameo::mailbox::unbounded());
         let node_dir_ref = NodeDirectoryActor::spawn_with_mailbox((), kameo::mailbox::unbounded());
+        node_dir_ref
+            .tell(ConfigureNodeDirectory(self.node_directory.clone()))
+            .try_send()
+            .expect("configure NodeDirectoryActor");
 
         self.system_actors = Some(KameoSystemActorRefs {
             spawn_managers: spawn_refs,
@@ -1559,18 +1563,8 @@ impl KameoRuntime {
         &mut self.node_directory
     }
 
-    /// Register a peer node as connected in the directory.
-    ///
-    /// **Post-validation only:** this method assumes the peer has already
-    /// passed the version handshake. Callers should validate compatibility
-    /// (via [`handshake_request`](Self::handshake_request) +
-    /// [`validate_handshake`](dactor::validate_handshake) +
-    /// [`verify_peer_identity`](dactor::verify_peer_identity)) before calling
-    /// this method. Direct calls bypass compatibility checks.
-    ///
-    /// If the peer already exists, updates its status to `Connected` and
-    /// preserves the existing address when `address` is `None`.
-    /// Emits a `ClusterEvent::NodeJoined` if the peer was not previously connected.
+    /// Admit a peer advertisement; this does not establish a connection.
+    /// Existing local endpoint pins cannot be replaced by remote input.
     pub fn connect_peer(
         &mut self,
         peer_id: NodeId,
@@ -1579,41 +1573,27 @@ impl KameoRuntime {
         self.try_connect_peer(peer_id, address, None)
     }
 
-    /// Session-aware topology admission.
+    /// Authenticate/authorize an advertisement, then apply receiver endpoint policy.
     pub fn try_connect_peer(
         &mut self,
         peer_id: NodeId,
         address: Option<String>,
         session: Option<&dactor::RemoteSession>,
     ) -> Result<(), dactor::RemoteAuthenticationError> {
-        self.remote_authentication.authorize(
+        let peer = self.remote_authentication.authorize(
             session,
             dactor::RemotePermission::ConnectPeer {
                 node: &peer_id,
                 address: address.as_deref(),
             },
         )?;
-        let was_connected = self.node_directory.is_connected(&peer_id);
-        if let Some(existing) = self.node_directory.get_peer(&peer_id) {
-            let resolved_address = address.or_else(|| existing.address.clone());
-            self.node_directory.remove_peer(&peer_id);
-            self.node_directory
-                .add_peer(peer_id.clone(), resolved_address);
-        } else {
-            self.node_directory.add_peer(peer_id.clone(), address);
-        }
         self.node_directory
-            .set_status(&peer_id, PeerStatus::Connected);
-        if !was_connected {
-            self.cluster_events
-                .emit(dactor::ClusterEvent::NodeJoined(peer_id));
-        }
-        Ok(())
+            .advertise(peer_id, address, peer.as_ref())
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))
     }
 
-    /// Mark a peer as disconnected.
-    ///
-    /// Emits a `ClusterEvent::NodeLeft` if the peer was previously connected.
+    /// Request administrative disconnect, subject to explicit receiver policy.
+    /// This does not close the underlying transport socket.
     pub fn disconnect_peer(
         &mut self,
         peer_id: &NodeId,
@@ -1621,18 +1601,63 @@ impl KameoRuntime {
         self.try_disconnect_peer(peer_id, None)
     }
 
-    /// Session-aware disconnect admission.
+    /// Session-aware administrative disconnect; default directory policy rejects it.
     pub fn try_disconnect_peer(
         &mut self,
         peer_id: &NodeId,
         session: Option<&dactor::RemoteSession>,
     ) -> Result<(), dactor::RemoteAuthenticationError> {
-        self.remote_authentication
+        let peer = self
+            .remote_authentication
             .authorize(session, dactor::RemotePermission::DisconnectPeer(peer_id))?;
-        let was_connected = self.node_directory.is_connected(peer_id);
-        self.node_directory
-            .set_status(peer_id, PeerStatus::Disconnected);
-        if was_connected {
+        let changed = self
+            .node_directory
+            .request_disconnect(peer_id, peer.as_ref())
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))?;
+        if changed {
+            self.cluster_events
+                .emit(dactor::ClusterEvent::NodeLeft(peer_id.clone()));
+        }
+        Ok(())
+    }
+
+    /// Install receiver-owned topology/destination policy; retains local pins and state.
+    pub fn with_peer_directory_policy(
+        mut self,
+        policy: Arc<dyn dactor::PeerDirectoryPolicy>,
+    ) -> Result<Self, dactor::SerializationError> {
+        self.node_directory.set_policy(policy)?;
+        Ok(self)
+    }
+
+    /// Trusted transport hook after actual socket establishment and version checks.
+    /// Required mode verifies the expected identity even during Audit/Disabled rollout.
+    pub fn confirm_peer_connected(
+        &self,
+        target: &dactor::PeerConnectionTarget,
+        session: &dactor::RemoteSession,
+    ) -> Result<(), dactor::RemoteAuthenticationError> {
+        let changed = self
+            .node_directory
+            .confirm_connected(target, &self.remote_authentication, session)
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))?;
+        if changed {
+            self.cluster_events
+                .emit(dactor::ClusterEvent::NodeJoined(target.node_id().clone()));
+        }
+        Ok(())
+    }
+
+    /// Trusted transport close hook; old-session teardown cannot clear a newer peer binding.
+    /// Also reclaims the closed connection's remote watch subscriptions.
+    pub fn confirm_peer_disconnected(
+        &self,
+        peer_id: &NodeId,
+        session: &dactor::RemoteSession,
+    ) -> Result<(), dactor::SerializationError> {
+        self.watch_manager.remove_session(session);
+        let changed = self.node_directory.confirm_disconnected(peer_id, session)?;
+        if changed {
             self.cluster_events
                 .emit(dactor::ClusterEvent::NodeLeft(peer_id.clone()));
         }
@@ -1888,24 +1913,22 @@ impl KameoRuntime {
             SYSTEM_MSG_TYPE_CONNECT_PEER => {
                 let (peer_id, address) = dactor::proto::decode_connect_peer(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode ConnectPeer: {e}")))?;
-
-                refs.node_directory
-                    .tell(crate::system_actors::ConnectPeer { peer_id, address })
-                    .await
-                    .map_err(|e| RoutingError::new(format!("NodeDirectory tell: {e}")))?;
-
+                self.node_directory
+                    .advertise(peer_id, address, peer)
+                    .map_err(|e| RoutingError::new(e.to_string()))?;
                 Ok(RoutingOutcome::Acknowledged)
             }
-
             SYSTEM_MSG_TYPE_DISCONNECT_PEER => {
                 let peer_id = dactor::proto::decode_disconnect_peer(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode DisconnectPeer: {e}")))?;
-
-                refs.node_directory
-                    .tell(crate::system_actors::DisconnectPeer(peer_id))
-                    .await
-                    .map_err(|e| RoutingError::new(format!("NodeDirectory tell: {e}")))?;
-
+                let changed = self
+                    .node_directory
+                    .request_disconnect(&peer_id, peer)
+                    .map_err(|e| RoutingError::new(e.to_string()))?;
+                if changed {
+                    self.cluster_events
+                        .emit(dactor::ClusterEvent::NodeLeft(peer_id));
+                }
                 Ok(RoutingOutcome::Acknowledged)
             }
 

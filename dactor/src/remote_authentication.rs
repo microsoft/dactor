@@ -57,7 +57,7 @@ impl RemoteSession {
         self.evidence.downcast_ref()
     }
 
-    /// Whether trusted transport cleanup has closed this connection for watch admission.
+    /// Whether trusted transport cleanup has closed this connection.
     pub fn is_closed(&self) -> bool {
         self.connection.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -308,6 +308,29 @@ impl RemoteAuthentication {
         let peer = VerifiedPeer { node_id };
         self.check_permission(&peer, permission)?;
         Ok(Some(peer))
+    }
+
+    /// Verify the actual transport connection against an expected peer, without
+    /// interpreting an advertisement or applying topology-operation authorization.
+    /// Required identity matching is strict even during Disabled/Audit rollout.
+    pub fn verify_connection(
+        &self,
+        expected: &NodeId,
+        session: Option<&RemoteSession>,
+    ) -> Result<Option<VerifiedPeer>, RemoteAuthenticationError> {
+        let Some(required) = &self.required else {
+            return Ok(None);
+        };
+        let session = session.ok_or_else(|| {
+            RemoteAuthenticationError::new("required mode needs transport session evidence")
+        })?;
+        let node_id = required.verifier.verify(session)?;
+        if node_id.0.is_empty() || node_id != *expected {
+            return Err(RemoteAuthenticationError::new(
+                "transport peer identity does not match expected node",
+            ));
+        }
+        Ok(Some(VerifiedPeer { node_id }))
     }
 
     pub(crate) fn check_permission(

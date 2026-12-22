@@ -370,6 +370,24 @@ async fn na4_node_directory_actor_connect_disconnect() {
         .expect("spawn failed");
 
     let peer = NodeId("peer-1".into());
+    let directory = dactor::NodeDirectory::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    actor_ref
+        .cast(NodeDirectoryMsg::TryConnectPeer {
+            peer_id: peer.clone(),
+            address: Some("10.0.0.1:4697".into()),
+            reply: tx,
+        })
+        .unwrap();
+    assert!(rx.await.unwrap().is_err());
+    directory
+        .configure_peer(peer.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
+    actor_ref
+        .cast(NodeDirectoryMsg::Configure {
+            directory: directory.clone(),
+        })
+        .unwrap();
 
     actor_ref
         .cast(NodeDirectoryMsg::ConnectPeer {
@@ -388,7 +406,12 @@ async fn na4_node_directory_actor_connect_disconnect() {
             reply: tx,
         })
         .expect("send failed");
-    assert!(rx.await.unwrap());
+    assert!(!rx.await.unwrap());
+    let target = directory.connection_target(&peer).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    directory
+        .confirm_connected(&target, &dactor::RemoteAuthentication::default(), &session)
+        .unwrap();
 
     // Check counts
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -409,11 +432,16 @@ async fn na4_node_directory_actor_connect_disconnect() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     actor_ref
         .cast(NodeDirectoryMsg::IsConnected {
-            peer_id: peer,
+            peer_id: peer.clone(),
             reply: tx,
         })
         .expect("send failed");
-    assert!(!rx.await.unwrap());
+    assert!(
+        rx.await.unwrap(),
+        "untrusted native disconnect must not clear a live connection"
+    );
+    directory.confirm_disconnected(&peer, &session).unwrap();
+    assert!(!directory.is_connected(&peer));
 
     actor_ref.stop(None);
 }
@@ -425,6 +453,20 @@ async fn na4_node_directory_actor_reconnect_preserves_address() {
         .expect("spawn failed");
 
     let peer = NodeId("peer-1".into());
+    let directory = dactor::NodeDirectory::new();
+    directory
+        .configure_peer(peer.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
+    actor_ref
+        .cast(NodeDirectoryMsg::Configure {
+            directory: directory.clone(),
+        })
+        .unwrap();
+    let target = directory.connection_target(&peer).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    directory
+        .confirm_connected(&target, &dactor::RemoteAuthentication::default(), &session)
+        .unwrap();
 
     // Connect with address
     actor_ref

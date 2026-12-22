@@ -393,10 +393,38 @@ impl kameo::Actor for NodeDirectoryActor {
     }
 }
 
-/// Message: register a peer node as connected.
+/// Install the runtime-owned shared directory before handling requests.
+pub struct ConfigureNodeDirectory(pub NodeDirectory);
+
+impl kameo::message::Message<ConfigureNodeDirectory> for NodeDirectoryActor {
+    type Reply = ();
+    async fn handle(
+        &mut self,
+        msg: ConfigureNodeDirectory,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) {
+        self.directory = msg.0;
+    }
+}
+
+/// Message: advertise a peer, not proof of connection establishment.
 pub struct ConnectPeer {
     pub peer_id: NodeId,
     pub address: Option<String>,
+}
+
+/// Fallible local advertisement; applies receiver policy without marking connected.
+pub struct TryConnectPeer(pub ConnectPeer);
+
+impl kameo::message::Message<TryConnectPeer> for NodeDirectoryActor {
+    type Reply = Result<(), dactor::SerializationError>;
+    async fn handle(
+        &mut self,
+        msg: TryConnectPeer,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.directory.advertise(msg.0.peer_id, msg.0.address, None)
+    }
 }
 
 impl kameo::message::Message<ConnectPeer> for NodeDirectoryActor {
@@ -407,19 +435,13 @@ impl kameo::message::Message<ConnectPeer> for NodeDirectoryActor {
         msg: ConnectPeer,
         _ctx: &mut kameo::message::Context<Self, Self::Reply>,
     ) {
-        if let Some(existing) = self.directory.get_peer(&msg.peer_id) {
-            let resolved = msg.address.or_else(|| existing.address.clone());
-            self.directory.remove_peer(&msg.peer_id);
-            self.directory.add_peer(msg.peer_id.clone(), resolved);
-        } else {
-            self.directory.add_peer(msg.peer_id.clone(), msg.address);
+        if let Err(error) = self.directory.advertise(msg.peer_id, msg.address, None) {
+            tracing::warn!(%error, "native peer advertisement rejected");
         }
-        self.directory
-            .set_status(&msg.peer_id, PeerStatus::Connected);
     }
 }
 
-/// Message: mark a peer as disconnected.
+/// Request receiver-policy-controlled administrative invalidation.
 pub struct DisconnectPeer(pub NodeId);
 
 impl kameo::message::Message<DisconnectPeer> for NodeDirectoryActor {
@@ -430,7 +452,9 @@ impl kameo::message::Message<DisconnectPeer> for NodeDirectoryActor {
         msg: DisconnectPeer,
         _ctx: &mut kameo::message::Context<Self, Self::Reply>,
     ) {
-        self.directory.set_status(&msg.0, PeerStatus::Disconnected);
+        if let Err(error) = self.directory.request_disconnect(&msg.0, None) {
+            tracing::warn!(%error, "native peer disconnect rejected");
+        }
     }
 }
 
@@ -490,6 +514,6 @@ impl kameo::message::Message<GetPeerInfo> for NodeDirectoryActor {
         msg: GetPeerInfo,
         _ctx: &mut kameo::message::Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.directory.get_peer(&msg.0).cloned()
+        self.directory.get_peer(&msg.0)
     }
 }

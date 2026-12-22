@@ -56,10 +56,15 @@ pub mod metrics;
 pub mod node;
 /// Per-destination outbound priority queue for remote messages.
 pub mod outbound_queue;
+/// Receiver-owned endpoint authority and confirmed peer connectivity.
+pub mod peer_directory;
 /// Persistence support: journals, snapshots, and durable state.
 pub mod persistence;
 /// Actor pool routing and configuration.
 pub mod pool;
+pub use peer_directory::{
+    LocalPeerAuthority, PeerConnectionTarget, PeerDirectoryPolicy, PeerEndpoint,
+};
 /// Protobuf serialization for system messages and wire envelope framing.
 pub mod proto;
 /// Named actor registry for service location.
