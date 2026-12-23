@@ -8,7 +8,7 @@ use dactor::{ClusterDiscovery, DiscoveryError};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{api::ListParams, Api, Client};
 use std::fmt;
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -133,8 +133,7 @@ impl KubernetesDiscovery {
 
             match ip {
                 Some(ip) => {
-                    let port = self.resolve_port(&pod).unwrap_or(self.config.port);
-                    addresses.push(format!("{ip}:{port}"));
+                    addresses.push(self.pod_endpoint(&pod, ip)?);
                 }
                 None => {
                     tracing::warn!(pod = pod_name, "pod has no IP assigned");
@@ -143,6 +142,14 @@ impl KubernetesDiscovery {
         }
 
         Ok(addresses)
+    }
+
+    fn pod_endpoint(&self, pod: &Pod, ip: &str) -> Result<String, K8sDiscoveryError> {
+        let ip = ip
+            .parse::<IpAddr>()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let port = self.resolve_port(pod).unwrap_or(self.config.port);
+        Ok(SocketAddr::new(ip, port).to_string())
     }
 
     /// Resolve the port for a pod by looking up the configured `port_name`.
@@ -317,6 +324,38 @@ mod tests {
     use super::*;
 
     static POD_IP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn pod_endpoints_support_ipv4_and_ipv6_with_named_ports() {
+        use k8s_openapi::api::core::v1::{Container, ContainerPort, PodSpec};
+        let discovery = KubernetesDiscovery::builder()
+            .port(9000)
+            .port_name("actor")
+            .build();
+        let pod = Pod {
+            spec: Some(PodSpec {
+                containers: vec![Container {
+                    name: "worker".into(),
+                    ports: Some(vec![ContainerPort {
+                        container_port: 4697,
+                        name: Some("actor".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (ip, expected) in [("10.0.0.1", "10.0.0.1:4697"), ("fd00::1", "[fd00::1]:4697")] {
+            let address = discovery.pod_endpoint(&pod, ip).unwrap();
+            assert_eq!(address, expected);
+            dactor::NodeDirectory::new()
+                .configure_peer(dactor::NodeId("worker".into()), Some(address))
+                .unwrap();
+        }
+        assert!(discovery.pod_endpoint(&pod, "not-an-ip").is_err());
+    }
 
     #[test]
     fn builder_creates_valid_config() {

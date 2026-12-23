@@ -537,7 +537,16 @@ teardown returns no current-binding transition (`false` from core
 
 Only confirmed status transitions emit adapter `NodeJoined`/`NodeLeft` events.
 An explicitly permitted remote administrative disconnect can also emit
-`NodeLeft`. Trusted raw directory operations do not synthesize adapter events.
+`NodeLeft`, including native `DisconnectPeer` messages on runtime-owned actors.
+Runtime hooks, synchronous/routed disconnects and configured native actors share
+one membership dispatcher: directory transitions and their events are published
+in commit order, not concurrently. Subscriber callbacks run without holding the
+directory or dispatcher mutex. Same-thread callback reentry may commit another
+transition, but its event is deferred until every subscriber has received the
+current event. Slow callbacks apply backpressure to other membership callers;
+do not synchronously wait in a callback for another thread's membership update.
+Trusted raw directory operations do not synthesize adapter events, and manually
+emitted events do not participate in this ordering guarantee.
 Pins, policy changes and local overrides do not close sockets or retroactively
 revoke application traffic; the consumer owns draining/revalidation.
 Validation cannot atomically lock configuration across an external socket dial:
@@ -557,12 +566,22 @@ advertisement-based `Connected` status. Replace transport-close calls to
 `Vec<PeerInfo>`, both **owned snapshots**; remove downstream `.cloned()` and
 borrowed-type annotations. `NodeDirectory::clone()` shares state, not an
 independent map. Native actors use the runtime's same directory.
-Ractor adds `NodeDirectoryMsg::{Configure, TryConnectPeer}`, which requires
-updating downstream exhaustive matches. Kameo adds `ConfigureNodeDirectory`
-and `TryConnectPeer`; Coerce adds `NodeDirectoryActor::with_directory` and
-`TryConnectPeer`. Legacy unit-returning native advertisements/disconnects log
+Ractor adds `NodeDirectoryMsg::{Configure, ConfigureEvents, TryConnectPeer}`,
+which requires updating downstream exhaustive matches. Its native directory
+actor state is now `(NodeDirectory, Option<RactorClusterEvents>)`; custom state
+integrations must adapt. Kameo adds `ConfigureNodeDirectory`,
+`ConfigureNodeDirectoryEvents` and `TryConnectPeer`; Coerce adds
+`NodeDirectoryActor::{with_directory, with_events}` and `TryConnectPeer`.
+Runtime startup installs the shared event sink before exposing native references;
+standalone native actors need the same sink configuration to publish events.
+Legacy unit-returning native advertisements/disconnects log
 denials; use fallible `TryConnectPeer` or guarded directory methods when the
 caller needs admission results.
+
+Kubernetes pod discovery and both Azure discovery paths format parsed IP
+addresses with their selected ports, including brackets around IPv6 literals
+(for example `[fd00::1]:9000`). Their results can be passed directly to
+`configure_peer`; invalid IP data is reported as a discovery error.
 
 Native configuration messages, `add_peer`, `set_status`, `remove_peer` and
 `configure_peer` remain **trusted local capabilities**, not remote ingress.

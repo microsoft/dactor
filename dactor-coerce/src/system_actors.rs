@@ -393,17 +393,27 @@ impl Handler<GetActiveCount> for CancelManagerActor {
 /// Native coerce actor wrapping [`NodeDirectory`].
 pub struct NodeDirectoryActor {
     directory: NodeDirectory,
+    events: Option<crate::cluster::CoerceClusterEvents>,
 }
 
 impl NodeDirectoryActor {
     /// Wrap the runtime's shared directory.
     pub fn with_directory(directory: NodeDirectory) -> Self {
-        Self { directory }
+        Self {
+            directory,
+            events: None,
+        }
+    }
+    /// Share the runtime's ordered membership event sink.
+    pub fn with_events(mut self, events: crate::cluster::CoerceClusterEvents) -> Self {
+        self.events = Some(events);
+        self
     }
     /// Create a new `NodeDirectoryActor`.
     pub fn new() -> Self {
         Self {
             directory: NodeDirectory::new(),
+            events: None,
         }
     }
 }
@@ -464,7 +474,16 @@ impl Message for DisconnectPeer {
 #[async_trait::async_trait]
 impl Handler<DisconnectPeer> for NodeDirectoryActor {
     async fn handle(&mut self, msg: DisconnectPeer, _ctx: &mut ActorContext) {
-        if let Err(error) = self.directory.request_disconnect(&msg.0, None) {
+        let update = || {
+            self.directory
+                .request_disconnect(&msg.0, None)
+                .map(|changed| changed.then(|| dactor::ClusterEvent::NodeLeft(msg.0.clone())))
+        };
+        let result = match &self.events {
+            Some(events) => events.update_membership(update),
+            None => update().map(|_| ()),
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "native peer disconnect rejected");
         }
     }

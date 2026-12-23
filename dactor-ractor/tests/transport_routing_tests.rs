@@ -898,6 +898,45 @@ async fn na10_route_cancel_acknowledged() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn membership_events_remain_ordered_when_a_join_callback_disconnects() {
+    use dactor::{ClusterEvent, ClusterEvents};
+    use std::sync::{Arc, Mutex};
+    let runtime = Arc::new(setup_runtime().await);
+    let node = NodeId("callback-peer".into());
+    runtime
+        .node_directory()
+        .configure_peer(node.clone(), None)
+        .unwrap();
+    let session = dactor::RemoteSession::new(Arc::new(()));
+    let weak = Arc::downgrade(&runtime);
+    let evidence = session.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = events.clone();
+    runtime
+        .cluster_events()
+        .subscribe(Box::new(move |event| {
+            if let ClusterEvent::NodeJoined(node) = &event {
+                weak.upgrade()
+                    .unwrap()
+                    .confirm_peer_disconnected(node, &evidence)
+                    .unwrap();
+            }
+            captured.lock().unwrap().push(event);
+        }))
+        .unwrap();
+    let target = runtime.node_directory().connection_target(&node).unwrap();
+    runtime.confirm_peer_connected(&target, &session).unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            ClusterEvent::NodeJoined(node.clone()),
+            ClusterEvent::NodeLeft(node.clone())
+        ]
+    );
+    assert!(!runtime.is_peer_connected(&node));
+}
+
+#[tokio::test]
 async fn na10_route_connect_disconnect_peer() {
     let mut runtime = setup_runtime().await;
     use dactor::ClusterEvents;
@@ -975,7 +1014,10 @@ async fn na10_route_connect_disconnect_peer() {
     let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
     runtime.confirm_peer_connected(&target, &session).unwrap();
     runtime.confirm_peer_connected(&target, &session).unwrap();
-    assert_eq!(events.lock().unwrap().len(), 1);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![dactor::ClusterEvent::NodeJoined(node.clone())]
+    );
     assert!(runtime.is_peer_connected(&node));
     assert!(!directory.is_authenticated(&node));
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1007,7 +1049,13 @@ async fn na10_route_connect_disconnect_peer() {
     assert!(runtime.is_peer_connected(&node));
     runtime.confirm_peer_disconnected(&node, &session).unwrap();
     runtime.confirm_peer_disconnected(&node, &session).unwrap();
-    assert_eq!(events.lock().unwrap().len(), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            dactor::ClusterEvent::NodeJoined(node.clone()),
+            dactor::ClusterEvent::NodeLeft(node.clone())
+        ]
+    );
 
     // Verify peer was disconnected
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1021,6 +1069,46 @@ async fn na10_route_connect_disconnect_peer() {
         .unwrap();
     let connected = rx.await.unwrap();
     assert!(!connected);
+    struct Disconnects;
+    impl dactor::PeerDirectoryPolicy for Disconnects {
+        fn allows_disconnect(&self, _: Option<&dactor::VerifiedPeer>, _: &NodeId) -> bool {
+            true
+        }
+    }
+    directory
+        .clone()
+        .set_policy(std::sync::Arc::new(Disconnects))
+        .unwrap();
+    let target = directory.connection_target(&node).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    runtime.confirm_peer_connected(&target, &session).unwrap();
+    refs.node_directory
+        .cast(
+            dactor_ractor::system_actors::NodeDirectoryMsg::DisconnectPeer {
+                peer_id: node.clone(),
+            },
+        )
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    refs.node_directory
+        .cast(
+            dactor_ractor::system_actors::NodeDirectoryMsg::IsConnected {
+                peer_id: node.clone(),
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(!rx.await.unwrap());
+    runtime.confirm_peer_disconnected(&node, &session).unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            dactor::ClusterEvent::NodeJoined(node.clone()),
+            dactor::ClusterEvent::NodeLeft(node.clone()),
+            dactor::ClusterEvent::NodeJoined(node.clone()),
+            dactor::ClusterEvent::NodeLeft(node.clone()),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -308,6 +308,10 @@ impl ractor::Actor for CancelManagerActor {
 pub enum NodeDirectoryMsg {
     /// Install runtime-owned shared endpoint authority and peer state before use.
     Configure { directory: NodeDirectory },
+    /// Share the runtime's ordered membership event sink.
+    ConfigureEvents {
+        events: crate::cluster::RactorClusterEvents,
+    },
     /// Fallible local advertisement, not connection confirmation.
     TryConnectPeer {
         peer_id: NodeId,
@@ -342,7 +346,7 @@ pub struct NodeDirectoryActor;
 
 impl ractor::Actor for NodeDirectoryActor {
     type Msg = NodeDirectoryMsg;
-    type State = NodeDirectory;
+    type State = (NodeDirectory, Option<crate::cluster::RactorClusterEvents>);
     type Arguments = ();
 
     async fn pre_start(
@@ -350,7 +354,7 @@ impl ractor::Actor for NodeDirectoryActor {
         _myself: ractor::ActorRef<Self::Msg>,
         _args: Self::Arguments,
     ) -> Result<Self::State, ractor::ActorProcessingErr> {
-        Ok(NodeDirectory::new())
+        Ok((NodeDirectory::new(), None))
     }
 
     async fn handle(
@@ -359,7 +363,11 @@ impl ractor::Actor for NodeDirectoryActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ractor::ActorProcessingErr> {
+        let (state, events) = state;
         match message {
+            NodeDirectoryMsg::ConfigureEvents { events: sink } => {
+                *events = Some(sink);
+            }
             NodeDirectoryMsg::Configure { directory } => {
                 *state = directory;
             }
@@ -376,7 +384,16 @@ impl ractor::Actor for NodeDirectoryActor {
                 }
             }
             NodeDirectoryMsg::DisconnectPeer { peer_id } => {
-                if let Err(error) = state.request_disconnect(&peer_id, None) {
+                let update = || {
+                    state.request_disconnect(&peer_id, None).map(|changed| {
+                        changed.then(|| dactor::ClusterEvent::NodeLeft(peer_id.clone()))
+                    })
+                };
+                let result = match events {
+                    Some(events) => events.update_membership(update),
+                    None => update().map(|_| ()),
+                };
+                if let Err(error) = result {
                     tracing::warn!(%error, "native peer disconnect rejected");
                 }
             }

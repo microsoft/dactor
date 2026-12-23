@@ -108,6 +108,83 @@ pub trait ClusterEvents: Send + Sync + 'static {
     fn unsubscribe(&self, id: SubscriptionId) -> Result<(), ClusterError>;
 }
 
+#[derive(Default)]
+struct MembershipDispatchState {
+    owner: Option<std::thread::ThreadId>,
+    pending: std::collections::VecDeque<ClusterEvent>,
+}
+
+/// Adapter support for committing and publishing membership transitions in order.
+///
+/// Concurrent callers wait for publication. Same-thread callback reentry may
+/// commit another transition, but its event waits until the current event has
+/// reached every subscriber. Callbacks run without the dispatcher mutex held.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MembershipEventDispatcher {
+    state: std::sync::Mutex<MembershipDispatchState>,
+    available: std::sync::Condvar,
+}
+
+impl MembershipEventDispatcher {
+    /// Serialize a directory update and publish its optional transition.
+    /// Every call on this dispatcher must use the same event sink.
+    pub fn update<E>(
+        &self,
+        update: impl FnOnce() -> Result<Option<ClusterEvent>, E>,
+        publish: impl Fn(ClusterEvent),
+    ) -> Result<(), E> {
+        let current = std::thread::current().id();
+        let nested = {
+            let mut state = self.state.lock().unwrap();
+            while state.owner.is_some_and(|owner| owner != current) {
+                state = self.available.wait(state).unwrap();
+            }
+            let nested = state.owner.is_some();
+            state.owner = Some(current);
+            nested
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(update)).map(|result| {
+            result.map(|event| {
+                if let Some(event) = event {
+                    self.state.lock().unwrap().pending.push_back(event);
+                }
+            })
+        });
+        let mut publish_panic = None;
+        if !nested {
+            loop {
+                let event = {
+                    let mut state = self.state.lock().unwrap();
+                    match state.pending.pop_front() {
+                        Some(event) => Some(event),
+                        None => {
+                            state.owner = None;
+                            self.available.notify_all();
+                            None
+                        }
+                    }
+                };
+                let Some(event) = event else { break };
+                if let Err(panic) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish(event)))
+                {
+                    publish_panic.get_or_insert(panic);
+                }
+            }
+        }
+        match result {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(result) => {
+                if let Some(panic) = publish_panic {
+                    std::panic::resume_unwind(panic);
+                }
+                result
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ClusterEventEmitter
 // ---------------------------------------------------------------------------
@@ -242,6 +319,120 @@ pub trait UnreachableHandler: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_dispatch_preserves_order_during_callback_reentry() {
+        let dispatcher = MembershipEventDispatcher::default();
+        let events = std::sync::Mutex::new(Vec::new());
+        let node = NodeId("peer".into());
+        dispatcher
+            .update::<()>(
+                || Ok(Some(ClusterEvent::NodeJoined(node.clone()))),
+                |event| {
+                    if matches!(event, ClusterEvent::NodeJoined(_)) {
+                        dispatcher
+                            .update::<()>(
+                                || Ok(Some(ClusterEvent::NodeLeft(node.clone()))),
+                                |_| panic!("nested publication must be deferred"),
+                            )
+                            .unwrap();
+                    }
+                    events.lock().unwrap().push(event);
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ClusterEvent::NodeJoined(node.clone()),
+                ClusterEvent::NodeLeft(node)
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_membership_commits_wait_for_current_publication() {
+        use std::{
+            sync::{mpsc, Mutex},
+            time::Duration,
+        };
+        let dispatcher = MembershipEventDispatcher::default();
+        let events = Mutex::new(Vec::new());
+        let node = NodeId("peer".into());
+        let (publishing_tx, publishing_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (attempted_tx, attempted_rx) = mpsc::channel();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let release_rx = Mutex::new(release_rx);
+                dispatcher
+                    .update::<()>(
+                        || Ok(Some(ClusterEvent::NodeJoined(node.clone()))),
+                        |event| {
+                            publishing_tx.send(()).unwrap();
+                            release_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap();
+                            events.lock().unwrap().push(event);
+                        },
+                    )
+                    .unwrap();
+            });
+            publishing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| {
+                attempted_tx.send(()).unwrap();
+                dispatcher
+                    .update::<()>(
+                        || {
+                            committed_tx.send(()).unwrap();
+                            Ok(Some(ClusterEvent::NodeLeft(node.clone())))
+                        },
+                        |event| events.lock().unwrap().push(event),
+                    )
+                    .unwrap();
+            });
+            attempted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let premature_commit = committed_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+            assert!(premature_commit.is_err());
+        });
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ClusterEvent::NodeJoined(node.clone()),
+                ClusterEvent::NodeLeft(node)
+            ]
+        );
+    }
+
+    #[test]
+    fn membership_dispatch_releases_ownership_after_panics() {
+        for update_panics in [false, true] {
+            let dispatcher = MembershipEventDispatcher::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatcher
+                    .update::<()>(
+                        || {
+                            if update_panics {
+                                panic!("failed update");
+                            }
+                            Ok(Some(ClusterEvent::NodeJoined(NodeId("peer".into()))))
+                        },
+                        |_| panic!("failed publisher"),
+                    )
+                    .unwrap();
+            }));
+            assert!(result.is_err());
+            dispatcher
+                .update::<()>(|| Ok(None), |_| unreachable!())
+                .unwrap();
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 

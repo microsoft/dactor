@@ -1189,6 +1189,11 @@ impl RactorRuntime {
                 directory: self.node_directory.clone(),
             })
             .expect("configure NodeDirectoryActor");
+        node_dir_ref
+            .cast(NodeDirectoryMsg::ConfigureEvents {
+                events: self.cluster_events.clone(),
+            })
+            .expect("configure NodeDirectoryActor events");
 
         self.system_actors = Some(RactorSystemActorRefs {
             spawn_manager,
@@ -1712,15 +1717,13 @@ impl RactorRuntime {
         let peer = self
             .remote_authentication
             .authorize(session, dactor::RemotePermission::DisconnectPeer(peer_id))?;
-        let changed = self
-            .node_directory
-            .request_disconnect(peer_id, peer.as_ref())
-            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))?;
-        if changed {
-            self.cluster_events
-                .emit(dactor::ClusterEvent::NodeLeft(peer_id.clone()));
-        }
-        Ok(())
+        self.cluster_events
+            .update_membership(|| {
+                self.node_directory
+                    .request_disconnect(peer_id, peer.as_ref())
+                    .map(|changed| changed.then(|| dactor::ClusterEvent::NodeLeft(peer_id.clone())))
+            })
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))
     }
 
     /// Install receiver-owned topology/destination policy; retains local pins and state.
@@ -1739,15 +1742,15 @@ impl RactorRuntime {
         target: &dactor::PeerConnectionTarget,
         session: &dactor::RemoteSession,
     ) -> Result<(), dactor::RemoteAuthenticationError> {
-        let changed = self
-            .node_directory
-            .confirm_connected(target, &self.remote_authentication, session)
-            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))?;
-        if changed {
-            self.cluster_events
-                .emit(dactor::ClusterEvent::NodeJoined(target.node_id().clone()));
-        }
-        Ok(())
+        self.cluster_events
+            .update_membership(|| {
+                self.node_directory
+                    .confirm_connected(target, &self.remote_authentication, session)
+                    .map(|changed| {
+                        changed.then(|| dactor::ClusterEvent::NodeJoined(target.node_id().clone()))
+                    })
+            })
+            .map_err(|e| dactor::RemoteAuthenticationError::new(e.to_string()))
     }
 
     /// Trusted transport close hook; old-session teardown cannot clear a newer peer binding.
@@ -1758,12 +1761,11 @@ impl RactorRuntime {
         session: &dactor::RemoteSession,
     ) -> Result<(), dactor::SerializationError> {
         self.watch_manager.remove_session(session);
-        let changed = self.node_directory.confirm_disconnected(peer_id, session)?;
-        if changed {
-            self.cluster_events
-                .emit(dactor::ClusterEvent::NodeLeft(peer_id.clone()));
-        }
-        Ok(())
+        self.cluster_events.update_membership(|| {
+            self.node_directory
+                .confirm_disconnected(peer_id, session)
+                .map(|changed| changed.then(|| dactor::ClusterEvent::NodeLeft(peer_id.clone())))
+        })
     }
 
     /// Check if a peer node is connected.
@@ -2024,14 +2026,15 @@ impl RactorRuntime {
             SYSTEM_MSG_TYPE_DISCONNECT_PEER => {
                 let peer_id = dactor::proto::decode_disconnect_peer(&envelope.body)
                     .map_err(|e| RoutingError::new(format!("decode DisconnectPeer: {e}")))?;
-                let changed = self
-                    .node_directory
-                    .request_disconnect(&peer_id, peer)
+                self.cluster_events
+                    .update_membership(|| {
+                        self.node_directory
+                            .request_disconnect(&peer_id, peer)
+                            .map(|changed| {
+                                changed.then(|| dactor::ClusterEvent::NodeLeft(peer_id.clone()))
+                            })
+                    })
                     .map_err(|e| RoutingError::new(e.to_string()))?;
-                if changed {
-                    self.cluster_events
-                        .emit(dactor::ClusterEvent::NodeLeft(peer_id));
-                }
                 Ok(RoutingOutcome::Acknowledged)
             }
 

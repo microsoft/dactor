@@ -377,6 +377,7 @@ impl kameo::message::Message<GetActiveCount> for CancelManagerActor {
 /// Native kameo actor wrapping [`NodeDirectory`].
 pub struct NodeDirectoryActor {
     directory: NodeDirectory,
+    events: Option<crate::cluster::KameoClusterEvents>,
 }
 
 impl kameo::Actor for NodeDirectoryActor {
@@ -389,12 +390,27 @@ impl kameo::Actor for NodeDirectoryActor {
     ) -> Result<Self, Self::Error> {
         Ok(Self {
             directory: NodeDirectory::new(),
+            events: None,
         })
     }
 }
 
 /// Install the runtime-owned shared directory before handling requests.
 pub struct ConfigureNodeDirectory(pub NodeDirectory);
+
+/// Share the runtime's ordered membership event sink.
+pub struct ConfigureNodeDirectoryEvents(pub crate::cluster::KameoClusterEvents);
+
+impl kameo::message::Message<ConfigureNodeDirectoryEvents> for NodeDirectoryActor {
+    type Reply = ();
+    async fn handle(
+        &mut self,
+        msg: ConfigureNodeDirectoryEvents,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) {
+        self.events = Some(msg.0);
+    }
+}
 
 impl kameo::message::Message<ConfigureNodeDirectory> for NodeDirectoryActor {
     type Reply = ();
@@ -452,7 +468,16 @@ impl kameo::message::Message<DisconnectPeer> for NodeDirectoryActor {
         msg: DisconnectPeer,
         _ctx: &mut kameo::message::Context<Self, Self::Reply>,
     ) {
-        if let Err(error) = self.directory.request_disconnect(&msg.0, None) {
+        let update = || {
+            self.directory
+                .request_disconnect(&msg.0, None)
+                .map(|changed| changed.then(|| dactor::ClusterEvent::NodeLeft(msg.0.clone())))
+        };
+        let result = match &self.events {
+            Some(events) => events.update_membership(update),
+            None => update().map(|_| ()),
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "native peer disconnect rejected");
         }
     }

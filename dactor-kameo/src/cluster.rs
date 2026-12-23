@@ -15,6 +15,7 @@ type SubscriberMap = HashMap<SubscriptionId, Arc<dyn Fn(ClusterEvent) + Send + S
 pub struct KameoClusterEvents {
     subscribers: Arc<Mutex<SubscriberMap>>,
     next_id: Arc<AtomicU64>,
+    membership: Arc<dactor::cluster::MembershipEventDispatcher>,
 }
 
 impl KameoClusterEvents {
@@ -23,7 +24,15 @@ impl KameoClusterEvents {
         Self {
             subscribers: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
+            membership: Arc::default(),
         }
+    }
+
+    pub(crate) fn update_membership(
+        &self,
+        update: impl FnOnce() -> Result<Option<ClusterEvent>, dactor::SerializationError>,
+    ) -> Result<(), dactor::SerializationError> {
+        self.membership.update(update, |event| self.emit(event))
     }
 
     /// Emit a cluster event, notifying all subscribers.
