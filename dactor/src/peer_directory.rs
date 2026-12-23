@@ -95,7 +95,10 @@ pub trait PeerDirectoryPolicy: Send + Sync + 'static {
 
     /// Permit the exact resolved socket address the transport will connect to.
     ///
-    /// Check deployment ranges/ports here, including private cluster networks.
+    /// Defaults to deny, including locally pinned endpoints. For DNS endpoints,
+    /// this policy must check the resolved IP, not just the hostname or port.
+    /// Explicitly allow intended deployment ranges/ports and exclude unwanted
+    /// loopback, link-local/metadata and other private destinations.
     fn allows_destination(
         &self,
         _node: &NodeId,
@@ -120,8 +123,26 @@ struct State {
     pinned: HashSet<NodeId>,
     connections: HashMap<NodeId, Connection>,
     policy: Arc<dyn PeerDirectoryPolicy>,
-    revision: u64,
+    sequence: u64,
+    policy_revision: u64,
+    node_revisions: HashMap<NodeId, u64>,
     generations: HashMap<NodeId, u64>,
+}
+
+impl State {
+    fn touch_node(&mut self, node: &NodeId) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        if self.peers.contains_key(node) {
+            self.node_revisions.insert(node.clone(), self.sequence);
+        } else {
+            self.node_revisions.remove(node);
+        }
+        self.sequence
+    }
+
+    fn admission_revision(&self, node: &NodeId) -> (Option<u64>, u64) {
+        (self.node_revisions.get(node).copied(), self.policy_revision)
+    }
 }
 
 /// Trusted local snapshot captured before connection establishment.
@@ -133,7 +154,7 @@ pub struct PeerConnectionTarget {
     node: NodeId,
     endpoint: Option<PeerEndpoint>,
     generation: u64,
-    policy: Arc<dyn PeerDirectoryPolicy>,
+    policy_revision: u64,
 }
 
 impl PeerConnectionTarget {
@@ -151,6 +172,8 @@ impl PeerConnectionTarget {
 ///
 /// `add_peer`, `set_status` and `remove_peer` remain trusted local primitives.
 /// Network ingress must use the fallible guarded methods. Clones share state.
+/// After mutex poisoning, guarded methods return errors; infallible queries
+/// log and return empty/zero/false, and legacy local mutations log and do nothing.
 #[derive(Clone)]
 pub struct NodeDirectory(Arc<Mutex<State>>);
 
@@ -168,7 +191,9 @@ impl NodeDirectory {
             pinned: HashSet::new(),
             connections: HashMap::new(),
             policy: Arc::new(LocalPeerAuthority),
-            revision: 0,
+            sequence: 0,
+            policy_revision: 0,
+            node_revisions: HashMap::new(),
             generations: HashMap::new(),
         })))
     }
@@ -177,6 +202,16 @@ impl NodeDirectory {
         self.0
             .lock()
             .map_err(|_| SerializationError::new("peer directory unavailable after state panic"))
+    }
+
+    fn read<T: Default>(&self, snapshot: impl FnOnce(&State) -> T) -> T {
+        match self.lock() {
+            Ok(state) => snapshot(&state),
+            Err(error) => {
+                tracing::error!(%error, "peer directory query failed closed");
+                T::default()
+            }
+        }
     }
 
     fn check_node(node: &NodeId) -> Result<(), SerializationError> {
@@ -197,12 +232,15 @@ impl NodeDirectory {
     ) -> Result<(), SerializationError> {
         let mut state = self.lock()?;
         state.policy = policy;
-        state.revision = state.revision.wrapping_add(1);
+        state.sequence = state.sequence.wrapping_add(1);
+        state.policy_revision = state.sequence;
         Ok(())
     }
 
     /// Configure an authoritative endpoint from trusted local configuration/discovery.
     ///
+    /// Even an unchanged endpoint promotes an advertised entry to a local pin.
+    /// Its connection status is preserved, but later remote replacements are denied.
     /// A changed endpoint invalidates prior connection confirmation.
     pub fn configure_peer(
         &self,
@@ -219,6 +257,7 @@ impl NodeDirectory {
         }
         if state.peers.get(&node).is_some_and(|p| p.address == address) {
             state.pinned.insert(node.clone());
+            state.touch_node(&node);
         } else {
             state.connections.remove(&node);
             state.peers.insert(
@@ -230,10 +269,9 @@ impl NodeDirectory {
                 },
             );
             state.pinned.insert(node.clone());
-            let generation = state.revision.wrapping_add(1);
+            let generation = state.touch_node(&node);
             state.generations.insert(node, generation);
         }
-        state.revision = state.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -268,7 +306,7 @@ impl NodeDirectory {
                     ));
                 }
             }
-            (state.policy.clone(), state.revision)
+            (state.policy.clone(), state.admission_revision(&node))
         };
         if !policy.allows_advertisement(caller, &node, endpoint.as_ref()) {
             return Err(SerializationError::new(
@@ -276,9 +314,9 @@ impl NodeDirectory {
             ));
         }
         let mut state = self.lock()?;
-        if state.revision != revision {
+        if state.admission_revision(&node) != revision {
             return Err(SerializationError::new(
-                "peer directory changed; retry admission",
+                "peer or directory policy changed; retry admission",
             ));
         }
         if !state.peers.contains_key(&node) && state.peers.len() >= MAX_PEERS {
@@ -293,8 +331,7 @@ impl NodeDirectory {
                 address,
             },
         );
-        state.revision = state.revision.wrapping_add(1);
-        let generation = state.revision;
+        let generation = state.touch_node(&node);
         state.generations.insert(node, generation);
         Ok(())
     }
@@ -319,7 +356,7 @@ impl NodeDirectory {
                 .map(PeerEndpoint::parse)
                 .transpose()?,
             generation: state.generations[node],
-            policy: state.policy.clone(),
+            policy_revision: state.policy_revision,
         })
     }
 
@@ -330,7 +367,7 @@ impl NodeDirectory {
     ) -> Result<(), SerializationError> {
         if !Arc::ptr_eq(&self.0, &target.directory.0)
             || state.generations.get(&target.node) != Some(&target.generation)
-            || !Arc::ptr_eq(&state.policy, &target.policy)
+            || state.policy_revision != target.policy_revision
         {
             return Err(SerializationError::new(
                 "peer endpoint or policy changed; restart connection setup",
@@ -348,7 +385,7 @@ impl NodeDirectory {
         Self::check_node(node)?;
         let (policy, revision) = {
             let state = self.lock()?;
-            (state.policy.clone(), state.revision)
+            (state.policy.clone(), state.admission_revision(node))
         };
         if !policy.allows_disconnect(caller, node) {
             return Err(SerializationError::new(
@@ -356,9 +393,9 @@ impl NodeDirectory {
             ));
         }
         let mut state = self.lock()?;
-        if state.revision != revision {
+        if state.admission_revision(node) != revision {
             return Err(SerializationError::new(
-                "peer directory changed; retry admission",
+                "peer or directory policy changed; retry admission",
             ));
         }
         let was_connected = state
@@ -369,8 +406,7 @@ impl NodeDirectory {
             peer.status = PeerStatus::Disconnected;
         }
         state.connections.remove(node);
-        state.revision = state.revision.wrapping_add(1);
-        let generation = state.revision;
+        let generation = state.touch_node(node);
         if state.peers.contains_key(node) {
             state.generations.insert(node.clone(), generation);
         }
@@ -381,6 +417,9 @@ impl NodeDirectory {
     ///
     /// Required authentication verifies this connection's expected peer identity
     /// regardless of authorization rollout mode. Wire advertisements cannot call it.
+    /// Tracks only the latest session for a node; replacement does not close the
+    /// previous socket/session. The consumer must serialize replacement and drain
+    /// older connections; this directory is not a connection pool.
     pub fn confirm_connected(
         &self,
         target: &PeerConnectionTarget,
@@ -414,7 +453,7 @@ impl NodeDirectory {
                 authenticated: peer.is_some(),
             },
         );
-        state.revision = state.revision.wrapping_add(1);
+        state.touch_node(node);
         Ok(changed)
     }
 
@@ -442,8 +481,7 @@ impl NodeDirectory {
         if let Some(peer) = state.peers.get_mut(node) {
             peer.status = PeerStatus::Disconnected;
         }
-        state.revision = state.revision.wrapping_add(1);
-        let generation = state.revision;
+        let generation = state.touch_node(node);
         state.generations.insert(node.clone(), generation);
         Ok(changed)
     }
@@ -484,79 +522,76 @@ impl NodeDirectory {
     }
 
     /// Trusted local status override; not a remote-ingress or connection-verification API.
+    /// Logs and does nothing if the directory is poisoned.
     pub fn set_status(&mut self, node: &NodeId, status: PeerStatus) {
-        let mut state = self.0.lock().expect("peer directory state poisoned");
+        let mut state = match self.lock() {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::error!(%error, "trusted local peer status override rejected");
+                return;
+            }
+        };
         if let Some(info) = state.peers.get_mut(node) {
             info.status = status;
         }
         state.connections.remove(node);
-        state.revision = state.revision.wrapping_add(1);
-        let generation = state.revision;
+        let generation = state.touch_node(node);
         if state.peers.contains_key(node) {
             state.generations.insert(node.clone(), generation);
         }
     }
 
-    /// Trusted local removal.
+    /// Trusted local removal. Logs and does nothing if the directory is poisoned.
     pub fn remove_peer(&mut self, node: &NodeId) {
-        let mut state = self.0.lock().expect("peer directory state poisoned");
+        let mut state = match self.lock() {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::error!(%error, "trusted local peer removal rejected");
+                return;
+            }
+        };
         state.peers.remove(node);
         state.generations.remove(node);
         state.pinned.remove(node);
         state.connections.remove(node);
-        state.revision = state.revision.wrapping_add(1);
+        state.touch_node(node);
     }
 
-    /// Owned peer snapshot, safe across concurrent directory updates.
+    /// Owned peer snapshot; logs and returns `None` if the directory is poisoned.
     pub fn get_peer(&self, node: &NodeId) -> Option<PeerInfo> {
-        self.0
-            .lock()
-            .expect("peer directory state poisoned")
-            .peers
-            .get(node)
-            .cloned()
+        self.read(|state| state.peers.get(node).cloned())
     }
 
     /// Snapshot of known peer IDs.
     pub fn peer_nodes(&self) -> Vec<NodeId> {
-        self.0
-            .lock()
-            .expect("peer directory state poisoned")
-            .peers
-            .keys()
-            .cloned()
-            .collect()
+        self.read(|state| state.peers.keys().cloned().collect())
     }
 
     /// Owned snapshots for peers with a given status.
     pub fn peers_with_status(&self, status: PeerStatus) -> Vec<PeerInfo> {
-        self.0
-            .lock()
-            .expect("peer directory state poisoned")
-            .peers
-            .values()
-            .filter(|p| p.status == status)
-            .cloned()
-            .collect()
+        self.read(|state| {
+            state
+                .peers
+                .values()
+                .filter(|p| p.status == status)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Number of known peers.
     pub fn peer_count(&self) -> usize {
-        self.0
-            .lock()
-            .expect("peer directory state poisoned")
-            .peers
-            .len()
+        self.read(|state| state.peers.len())
     }
     /// Number of connected peers.
     pub fn connected_count(&self) -> usize {
-        self.0
-            .lock()
-            .expect("peer directory state poisoned")
-            .peers
-            .values()
-            .filter(|p| p.status == PeerStatus::Connected)
-            .count()
+        self.read(|state| {
+            state
+                .peers
+                .values()
+                .filter(|p| p.status == PeerStatus::Connected)
+                .count()
+        })
     }
     /// Whether a peer is marked connected.
     pub fn is_connected(&self, node: &NodeId) -> bool {
@@ -565,12 +600,7 @@ impl NodeDirectory {
     }
     /// Whether the current transport-confirmed connection had verified identity.
     pub fn is_authenticated(&self, node: &NodeId) -> bool {
-        self.0
-            .lock()
-            .expect("peer directory state poisoned")
-            .connections
-            .get(node)
-            .is_some_and(|c| c.authenticated)
+        self.read(|state| state.connections.get(node).is_some_and(|c| c.authenticated))
     }
 }
 
@@ -636,6 +666,199 @@ mod tests {
             Some(Arc::new(AllowAuthenticatedPeers)),
         )
         .unwrap()
+    }
+
+    struct OnAdmission<F>(F);
+    impl<F: Fn(&NodeId) + Send + Sync + 'static> PeerDirectoryPolicy for OnAdmission<F> {
+        fn allows_advertisement(
+            &self,
+            _: Option<&VerifiedPeer>,
+            node: &NodeId,
+            _: Option<&PeerEndpoint>,
+        ) -> bool {
+            (self.0)(node);
+            true
+        }
+
+        fn allows_disconnect(&self, _: Option<&VerifiedPeer>, node: &NodeId) -> bool {
+            (self.0)(node);
+            true
+        }
+    }
+
+    fn on_admission(
+        directory: &mut NodeDirectory,
+        change: impl Fn(&NodeDirectory, &NodeId) + Send + Sync + 'static,
+    ) {
+        let weak = Arc::downgrade(&directory.0);
+        directory
+            .set_policy(Arc::new(OnAdmission(move |node: &NodeId| {
+                change(&NodeDirectory(weak.upgrade().unwrap()), node);
+            })))
+            .unwrap();
+    }
+
+    #[test]
+    fn unrelated_connection_changes_do_not_force_admission_retries() {
+        for known in [false, true] {
+            for disconnect in [false, true] {
+                let mut directory = NodeDirectory::new();
+                directory.set_policy(Arc::new(ExplicitPolicy)).unwrap();
+                if known {
+                    directory
+                        .advertise(node(), Some("old.example:4697".into()), None)
+                        .unwrap();
+                    let target = directory.connection_target(&node()).unwrap();
+                    directory
+                        .confirm_connected(&target, &RemoteAuthentication::default(), &session())
+                        .unwrap();
+                }
+                let other = NodeId("other".into());
+                directory.configure_peer(other.clone(), None).unwrap();
+                on_admission(&mut directory, move |directory, _| {
+                    let target = directory.connection_target(&other).unwrap();
+                    directory
+                        .confirm_connected(&target, &RemoteAuthentication::default(), &session())
+                        .unwrap();
+                });
+                if disconnect {
+                    assert_eq!(directory.request_disconnect(&node(), None).unwrap(), known);
+                    assert!(!directory.is_connected(&node()));
+                } else {
+                    directory
+                        .advertise(node(), Some("new.example:4697".into()), None)
+                        .unwrap();
+                    assert_eq!(
+                        directory.get_peer(&node()).unwrap().address.as_deref(),
+                        Some("new.example:4697")
+                    );
+                    assert!(!directory.is_connected(&node()));
+                }
+                assert!(directory.is_connected(&NodeId("other".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn same_peer_connection_changes_still_invalidate_admission() {
+        for disconnect in [false, true] {
+            let mut directory = NodeDirectory::new();
+            directory.set_policy(Arc::new(ExplicitPolicy)).unwrap();
+            directory
+                .advertise(node(), Some("old.example:4697".into()), None)
+                .unwrap();
+            on_admission(&mut directory, |directory, node| {
+                let target = directory.connection_target(node).unwrap();
+                directory
+                    .confirm_connected(&target, &RemoteAuthentication::default(), &session())
+                    .unwrap();
+            });
+            let result = if disconnect {
+                directory.request_disconnect(&node(), None).map(|_| ())
+            } else {
+                directory.advertise(node(), Some("new.example:4697".into()), None)
+            };
+            assert!(result.is_err());
+            assert_eq!(
+                directory.get_peer(&node()).unwrap().address.as_deref(),
+                Some("old.example:4697")
+            );
+            assert!(directory.is_connected(&node()));
+        }
+    }
+
+    #[test]
+    fn policy_replacement_or_reinstallation_still_invalidates_admission() {
+        for disconnect in [false, true] {
+            for reinstall in [false, true] {
+                let mut directory = directory();
+                on_admission(&mut directory, move |directory, _| {
+                    let policy = if reinstall {
+                        directory.lock().unwrap().policy.clone()
+                    } else {
+                        Arc::new(LocalPeerAuthority)
+                    };
+                    directory.clone().set_policy(policy).unwrap();
+                });
+                let result = if disconnect {
+                    directory.request_disconnect(&node(), None).map(|_| ())
+                } else {
+                    directory.advertise(NodeId("new".into()), None, None)
+                };
+                assert!(result.is_err());
+                assert_eq!(directory.peer_count(), 1);
+                assert_eq!(
+                    directory.get_peer(&node()).unwrap().status,
+                    PeerStatus::Connecting
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_local_configuration_promotes_an_advertisement_to_a_pin() {
+        let mut directory = NodeDirectory::new();
+        directory.set_policy(Arc::new(ExplicitPolicy)).unwrap();
+        directory
+            .advertise(node(), Some("peer.example:4697".into()), None)
+            .unwrap();
+        let target = directory.connection_target(&node()).unwrap();
+        let session = session();
+        directory
+            .confirm_connected(&target, &RemoteAuthentication::default(), &session)
+            .unwrap();
+        directory
+            .configure_peer(node(), Some("peer.example:4697".into()))
+            .unwrap();
+        assert!(directory.is_connected(&node()));
+        directory
+            .confirm_connected(&target, &RemoteAuthentication::default(), &session)
+            .unwrap();
+        assert!(directory
+            .advertise(node(), Some("new.example:4697".into()), None)
+            .is_err());
+        assert_eq!(
+            directory.get_peer(&node()).unwrap().address.as_deref(),
+            Some("peer.example:4697")
+        );
+    }
+
+    #[test]
+    fn pin_promotion_during_policy_check_cannot_be_overwritten() {
+        let mut directory = NodeDirectory::new();
+        directory.set_policy(Arc::new(ExplicitPolicy)).unwrap();
+        directory
+            .advertise(node(), Some("peer.example:4697".into()), None)
+            .unwrap();
+        on_admission(&mut directory, |directory, node| {
+            let address = directory.get_peer(node).unwrap().address;
+            directory.configure_peer(node.clone(), address).unwrap();
+        });
+        assert!(directory
+            .advertise(node(), Some("new.example:4697".into()), None)
+            .is_err());
+        assert_eq!(
+            directory.get_peer(&node()).unwrap().address.as_deref(),
+            Some("peer.example:4697")
+        );
+        assert!(directory
+            .advertise(node(), Some("new.example:4697".into()), None)
+            .is_err());
+    }
+
+    #[test]
+    fn reinstalling_the_same_policy_invalidates_connection_targets() {
+        let mut directory = directory();
+        let policy = Arc::new(ExplicitPolicy);
+        directory.set_policy(policy.clone()).unwrap();
+        let target = directory.connection_target(&node()).unwrap();
+        directory.set_policy(policy).unwrap();
+        assert!(directory
+            .confirm_connected(&target, &RemoteAuthentication::default(), &session())
+            .is_err());
+        assert!(directory
+            .validate_destination(&target, "10.1.2.3:4697".parse().unwrap())
+            .is_err());
     }
 
     #[test]
@@ -758,6 +981,10 @@ mod tests {
             directory
                 .confirm_connected(&target, &authentication, &fresh)
                 .unwrap();
+            assert!(
+                !old.is_closed(),
+                "the consumer, not the directory, owns draining the replaced socket"
+            );
             assert!(!directory.confirm_disconnected(&node(), &old).unwrap());
             assert!(old.is_closed());
             assert!(directory.is_connected(&node()));
@@ -971,14 +1198,49 @@ mod tests {
     fn poisoned_state_fails_guarded_admission_closed() {
         let directory = directory();
         let target = directory.connection_target(&node()).unwrap();
+        directory
+            .confirm_connected(&target, &required(Arc::new(EvidenceVerifier)), &session())
+            .unwrap();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = directory.0.lock().unwrap();
             panic!("test interrupted state update");
         }));
-        assert!(directory.advertise(node(), None, None).is_err());
-        assert!(directory.configure_peer(node(), None).is_err());
-        assert!(directory
-            .confirm_connected(&target, &RemoteAuthentication::default(), &session())
-            .is_err());
+        for mut directory in [directory.clone(), directory] {
+            assert!(directory.advertise(node(), None, None).is_err());
+            assert!(directory.configure_peer(node(), None).is_err());
+            assert!(directory
+                .confirm_connected(&target, &RemoteAuthentication::default(), &session())
+                .is_err());
+            assert!(directory.connection_target(&node()).is_err());
+            assert!(directory.request_disconnect(&node(), None).is_err());
+            assert!(directory.confirm_disconnected(&node(), &session()).is_err());
+            assert!(directory
+                .validate_destination(&target, "10.1.2.3:4697".parse().unwrap())
+                .is_err());
+            assert!(directory.set_policy(Arc::new(ExplicitPolicy)).is_err());
+            assert!(directory.get_peer(&node()).is_none());
+            assert!(directory.peer_nodes().is_empty());
+            for status in [
+                PeerStatus::Connecting,
+                PeerStatus::Connected,
+                PeerStatus::Disconnected,
+            ] {
+                assert!(directory.peers_with_status(status).is_empty());
+            }
+            assert_eq!(directory.peer_count(), 0);
+            assert_eq!(directory.connected_count(), 0);
+            assert!(!directory.is_connected(&node()));
+            assert!(!directory.is_authenticated(&node()));
+            directory.set_status(&node(), PeerStatus::Disconnected);
+            directory.remove_peer(&node());
+            assert!(directory.0.is_poisoned());
+            let retained = directory.0.lock().err().unwrap().into_inner();
+            assert_eq!(retained.peers[&node()].status, PeerStatus::Connected);
+            assert_eq!(
+                retained.peers[&node()].address.as_deref(),
+                Some("peer.example:4697")
+            );
+            assert!(retained.connections[&node()].authenticated);
+        }
     }
 }

@@ -402,6 +402,25 @@ The shared `NodeDirectory` defaults to `LocalPeerAuthority`:
   at the integration boundary below. Local configuration is not implicit
   permission to dial every IP DNS happens to return.
 
+**Dialing is denied by default, including trusted pinned IP addresses.** Install
+a deployment-specific destination policy before attempting outbound connections;
+configuring a peer or enabling authentication does not enable dialing.
+For hostname endpoints, the built-in checks enforce syntax and port, not the
+resolved IP's deployment suitability. A policy that checks only the hostname or
+port can still allow loopback, metadata or unwanted private destinations. The
+static allowlist below approves exact sockets; broader policies must explicitly
+evaluate every resolved IPv4/IPv6 address and the deployment's intended ranges.
+There is no automatic blanket private-range deny, since legitimate clusters
+often use private networks.
+
+Calling `configure_peer` for an unchanged address deliberately **promotes an
+advertised entry to a local pin**, including an unchanged `None` address. It
+preserves the current status and connection binding, but subsequent remote
+endpoint replacements are denied even if the policy permits them. Unchanged/
+`None` advertisements remain idempotent. Only trusted configuration can replace
+that pin; use `advertise`, not `configure_peer`, to repeat untrusted membership
+information without claiming local authority.
+
 Endpoint syntax is bounded ASCII `host:port` or `[IPv6]:port`, with a nonzero
 `u16` port. DNS labels must be nonempty alphanumeric/hyphen labels without
 leading/trailing hyphens; schemes, userinfo, paths, queries, whitespace and
@@ -409,9 +428,15 @@ control characters are rejected. Numeric-looking DNS names are not treated as
 trusted IP literals: validate the resulting socket. This is not a general URI
 parser. Limits are 1024 UTF-8 bytes per node ID (no control characters), 2048
 bytes per endpoint, and 4096 known peers. Invalid/denied requests leave state
-unchanged. Guarded operations fail closed after directory mutex poisoning;
-trusted infallible snapshot/compatibility helpers panic rather than recovering
-potentially inconsistent state.
+unchanged. After directory mutex poisoning, guarded operations return errors,
+infallible queries log an error and return `None`/empty/zero/false, and legacy
+`set_status`/`remove_peer` log an error and perform no mutation. This applies
+across clones: no directory method recovers or exposes the possibly inconsistent
+state, clears poisoning, or panics solely because the lock is poisoned.
+An empty infallible query is therefore not proof of an empty healthy cluster;
+use fallible guarded operations for admission and monitor the error logs.
+Rebuild directory/runtime state from trusted configuration rather than resuming
+the poisoned state.
 
 For example, this receiver-owned static IP allowlist permits only verified
 self-advertisement at an approved endpoint, and only the corresponding resolved
@@ -458,7 +483,12 @@ reconfigure a native actor after startup: those trusted raw capabilities can
 deliberately split the shared scope. Mutate the existing shared directory instead.
 Callbacks run outside the directory mutex and must be bounded. Treat policy
 configuration as immutable; install a replacement with `set_policy` when it
-changes so in-progress connection setup is invalidated.
+changes so in-progress connection setup is invalidated. Every `set_policy` call
+invalidates earlier policy snapshots, even when reinstalling the same `Arc`.
+Admission rechecks only the target peer's revision and the policy revision after
+the callback: unrelated peer connections/updates do not force a retry. Same-peer
+changes (including pin promotion/connection replacement) and policy changes
+still reject a stale admission. Capacity limits are rechecked under the lock.
 
 ### Integrating a real transport
 
@@ -496,6 +526,14 @@ control clients are not proof of end-to-end outbound request protection:
    This closes that opaque session and reclaims its watch subscriptions even
    when it never became the current binding. Late teardown cannot clear a newer
    connection. Never reuse a closed session; capture a fresh target for reconnect.
+
+The directory tracks **one current session per node**, not every open socket or
+a connection pool. A second successful confirmation replaces that binding; it
+does **not** close the first socket or mark its session closed. Serialize
+replacement and drain/close older sockets in the transport. Their eventual
+teardown returns no current-binding transition (`false` from core
+`confirm_disconnected`) and cannot disconnect the replacement. Do not treat
+`Connected` as an inventory of all open connections.
 
 Only confirmed status transitions emit adapter `NodeJoined`/`NodeLeft` events.
 An explicitly permitted remote administrative disconnect can also emit
