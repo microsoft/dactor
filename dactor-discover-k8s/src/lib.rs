@@ -316,6 +316,8 @@ pub fn pod_ip() -> Option<String> {
 mod tests {
     use super::*;
 
+    static POD_IP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn builder_creates_valid_config() {
         let discovery = KubernetesDiscovery::builder()
@@ -368,6 +370,7 @@ mod tests {
 
     #[test]
     fn pod_ip_returns_none_when_env_not_set() {
+        let _env = POD_IP_ENV_LOCK.lock().unwrap();
         std::env::remove_var("DACTOR_POD_IP");
         std::env::remove_var("POD_IP");
         assert!(pod_ip().is_none());
@@ -375,6 +378,7 @@ mod tests {
 
     #[test]
     fn pod_ip_reads_dactor_pod_ip_first() {
+        let _env = POD_IP_ENV_LOCK.lock().unwrap();
         std::env::set_var("DACTOR_POD_IP", "10.0.0.1");
         std::env::set_var("POD_IP", "10.0.0.2");
         assert_eq!(pod_ip(), Some("10.0.0.1".to_string()));
@@ -384,6 +388,7 @@ mod tests {
 
     #[test]
     fn pod_ip_falls_back_to_pod_ip_env() {
+        let _env = POD_IP_ENV_LOCK.lock().unwrap();
         std::env::remove_var("DACTOR_POD_IP");
         std::env::set_var("POD_IP", "10.0.0.99");
         assert_eq!(pod_ip(), Some("10.0.0.99".to_string()));
