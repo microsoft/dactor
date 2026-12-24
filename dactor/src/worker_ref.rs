@@ -3,7 +3,7 @@
 //! [`WorkerRef`] wraps either a local [`ActorRef`] or a
 //! [`RemoteActorRef`], implementing
 //! [`ActorRef<A>`] by delegating to the inner reference. This enables
-//! [`PoolRef`] to route messages across local and
+//! [`crate::pool::PoolRef`] to route messages across local and
 //! remote workers transparently.
 //!
 //! # Example
