@@ -317,6 +317,19 @@ async fn cp5_node_directory_connect_and_query() {
     let refs = runtime.system_actor_refs().unwrap();
 
     let peer = NodeId("peer-1".into());
+    assert!(refs
+        .node_directory
+        .send(TryConnectPeer(ConnectPeer {
+            peer_id: peer.clone(),
+            address: Some("10.0.0.1:4697".into()),
+        }))
+        .await
+        .unwrap()
+        .is_err());
+    runtime
+        .node_directory()
+        .configure_peer(peer.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
 
     refs.node_directory
         .send(ConnectPeer {
@@ -331,7 +344,10 @@ async fn cp5_node_directory_connect_and_query() {
         .send(IsConnected(peer.clone()))
         .await
         .unwrap();
-    assert!(connected);
+    assert!(!connected);
+    let target = runtime.node_directory().connection_target(&peer).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    runtime.confirm_peer_connected(&target, &session).unwrap();
 
     let count = refs.node_directory.send(GetPeerCount).await.unwrap();
     assert_eq!(count, 1);
@@ -355,6 +371,13 @@ async fn cp5_node_directory_disconnect() {
     let refs = runtime.system_actor_refs().unwrap();
 
     let peer = NodeId("peer-1".into());
+    runtime
+        .node_directory()
+        .configure_peer(peer.clone(), None)
+        .unwrap();
+    let target = runtime.node_directory().connection_target(&peer).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    runtime.confirm_peer_connected(&target, &session).unwrap();
 
     refs.node_directory
         .send(ConnectPeer {
@@ -374,7 +397,12 @@ async fn cp5_node_directory_disconnect() {
         .send(IsConnected(peer.clone()))
         .await
         .unwrap();
-    assert!(!connected);
+    assert!(
+        connected,
+        "untrusted native disconnect must not clear a live connection"
+    );
+    runtime.confirm_peer_disconnected(&peer, &session).unwrap();
+    assert!(!runtime.is_peer_connected(&peer));
 
     let count = refs.node_directory.send(GetPeerCount).await.unwrap();
     assert_eq!(count, 1);
@@ -387,6 +415,10 @@ async fn cp5_node_directory_reconnect_preserves_address() {
     let refs = runtime.system_actor_refs().unwrap();
 
     let peer = NodeId("peer-1".into());
+    runtime
+        .node_directory()
+        .configure_peer(peer.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
 
     refs.node_directory
         .send(ConnectPeer {

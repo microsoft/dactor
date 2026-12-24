@@ -6,6 +6,7 @@
 
 use dactor::{ClusterDiscovery, DiscoveryError};
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -354,7 +355,7 @@ impl VmssDiscovery {
             for nic in &page.value {
                 for ip_config in &nic.properties.ip_configurations {
                     if let Some(ip) = &ip_config.properties.private_ip_address {
-                        addresses.push(format!("{ip}:{}", self.config.port));
+                        addresses.push(private_endpoint(ip, self.config.port)?);
                     }
                 }
             }
@@ -574,7 +575,7 @@ impl AzureTagDiscovery {
                     .and_then(|v| v.as_str())
                 {
                     if let Ok(ip) = self.fetch_nic_private_ip(nic_id, &token).await {
-                        addresses.push(format!("{ip}:{}", self.config.port));
+                        addresses.push(private_endpoint(&ip, self.config.port)?);
                     }
                 }
             }
@@ -705,6 +706,13 @@ pub fn resource_group() -> Option<String> {
     std::env::var("AZURE_RESOURCE_GROUP").ok()
 }
 
+fn private_endpoint(ip: &str, port: u16) -> Result<String, AzureDiscoveryError> {
+    let ip = ip
+        .parse::<IpAddr>()
+        .map_err(|_| AzureDiscoveryError::ParseError("invalid private IP address".into()))?;
+    Ok(SocketAddr::new(ip, port).to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -712,6 +720,18 @@ pub fn resource_group() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_endpoints_support_ipv4_and_ipv6() {
+        for (ip, expected) in [("10.0.0.1", "10.0.0.1:9000"), ("fd00::1", "[fd00::1]:9000")] {
+            let address = private_endpoint(ip, 9000).unwrap();
+            assert_eq!(address, expected);
+            dactor::NodeDirectory::new()
+                .configure_peer(dactor::NodeId("worker".into()), Some(address))
+                .unwrap();
+        }
+        assert!(private_endpoint("not-an-ip", 9000).is_err());
+    }
 
     // -- VMSS builder -------------------------------------------------------
 

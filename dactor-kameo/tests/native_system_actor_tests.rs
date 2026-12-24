@@ -271,6 +271,21 @@ async fn na8_node_directory_connect_disconnect() {
     let actor_ref = NodeDirectoryActor::spawn_with_mailbox((), kameo::mailbox::unbounded());
 
     let peer = NodeId("peer-1".into());
+    let directory = dactor::NodeDirectory::new();
+    assert!(actor_ref
+        .ask(TryConnectPeer(ConnectPeer {
+            peer_id: peer.clone(),
+            address: Some("10.0.0.1:4697".into()),
+        }))
+        .await
+        .is_err());
+    directory
+        .configure_peer(peer.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
+    actor_ref
+        .ask(ConfigureNodeDirectory(directory.clone()))
+        .await
+        .unwrap();
 
     actor_ref
         .ask(ConnectPeer {
@@ -284,7 +299,12 @@ async fn na8_node_directory_connect_disconnect() {
         .ask(IsConnected(peer.clone()))
         .await
         .expect("ask failed");
-    assert!(connected);
+    assert!(!connected);
+    let target = directory.connection_target(&peer).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    directory
+        .confirm_connected(&target, &dactor::RemoteAuthentication::default(), &session)
+        .unwrap();
 
     let count = actor_ref.ask(GetPeerCount).await.expect("ask failed");
     assert_eq!(count, 1);
@@ -294,8 +314,16 @@ async fn na8_node_directory_connect_disconnect() {
         .await
         .expect("disconnect failed");
 
-    let connected = actor_ref.ask(IsConnected(peer)).await.expect("ask failed");
-    assert!(!connected);
+    let connected = actor_ref
+        .ask(IsConnected(peer.clone()))
+        .await
+        .expect("ask failed");
+    assert!(
+        connected,
+        "untrusted native disconnect must not clear a live connection"
+    );
+    directory.confirm_disconnected(&peer, &session).unwrap();
+    assert!(!directory.is_connected(&peer));
 }
 
 #[tokio::test]
@@ -303,6 +331,19 @@ async fn na8_node_directory_reconnect_preserves_address() {
     let actor_ref = NodeDirectoryActor::spawn_with_mailbox((), kameo::mailbox::unbounded());
 
     let peer = NodeId("peer-1".into());
+    let directory = dactor::NodeDirectory::new();
+    directory
+        .configure_peer(peer.clone(), Some("10.0.0.1:4697".into()))
+        .unwrap();
+    actor_ref
+        .ask(ConfigureNodeDirectory(directory.clone()))
+        .await
+        .unwrap();
+    let target = directory.connection_target(&peer).unwrap();
+    let session = dactor::RemoteSession::new(std::sync::Arc::new(()));
+    directory
+        .confirm_connected(&target, &dactor::RemoteAuthentication::default(), &session)
+        .unwrap();
 
     actor_ref
         .ask(ConnectPeer {

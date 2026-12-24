@@ -1,9 +1,10 @@
 # Remote authentication and staged authorization
 
 Remote authentication is **disabled by default**. Existing constructors, RPC
-envelopes, protobuf identifiers, application codecs, and authentication-disabled
-effects are unchanged. Four synchronous helper return types change as described
-below.
+envelopes, protobuf identifiers, and application codecs are unchanged. Peer
+advertisement/disconnect behavior is intentionally hardened even with authentication
+disabled; see **Peer endpoint authority and connection state** for migration.
+Four synchronous helper return types change as described below.
 
 ## Authentication versus authorization
 
@@ -264,7 +265,8 @@ named node is the caller. For self-service membership, explicitly require
 management, explicitly allow the administrator and the managed targets.
 Allowing every authenticated peer to edit arbitrary topology enables
 cross-node changes. Address/destination and actual dialing restrictions remain
-the transport/deployment's responsibility.
+the transport/deployment's responsibility. The directory additionally enforces
+receiver endpoint authority in every authorization mode; Audit does not bypass it.
 
 ### Writing a `RemoteAuthorizer`
 
@@ -373,6 +375,219 @@ admission APIs. Do not route untrusted traffic directly through them or use a
 separate default-disabled registry on an authenticated listener. Local control
 and discovery code may use those capabilities deliberately. A library cannot
 isolate itself from trusted code in the same process.
+
+## Peer endpoint authority and connection state
+
+`ConnectPeer`, `connect_peer`, `try_connect_peer` and native `ConnectPeer` messages
+are **advertisements, not connection confirmation**. An accepted new/changed
+advertisement has `Connecting` status. It never authenticates the named node or
+emits `NodeJoined`. Routers acknowledge actual directory admission rather than
+merely queueing a native message.
+
+The shared `NodeDirectory` defaults to `LocalPeerAuthority`:
+
+- Configure authoritative endpoints using trusted local configuration/discovery
+  and `configure_peer(node, address)?`. Never feed it untrusted wire claims.
+  Configured endpoints are pinned: remote requests cannot replace them, even
+  with `AllowAuthenticatedPeers` or a permissive directory policy.
+- Unknown remote peers and changed unpinned endpoints are rejected unless an
+  explicit `PeerDirectoryPolicy::allows_advertisement` permits them. An unchanged
+  advertisement, or `None` for an already-known peer, is idempotent and preserves
+  its address and connection status. `None` does not erase a configured endpoint.
+- Remote administrative disconnects require explicit `allows_disconnect`
+  permission, independently of `RemoteAuthorizer`. They invalidate directory
+  state, not the underlying socket. Default policy denies them. Neither a
+  supplied target node nor an address is automatically the authenticated caller.
+- Every actual dial destination requires explicit `allows_destination` approval
+  at the integration boundary below. Local configuration is not implicit
+  permission to dial every IP DNS happens to return.
+
+**Dialing is denied by default, including trusted pinned IP addresses.** Install
+a deployment-specific destination policy before attempting outbound connections;
+configuring a peer or enabling authentication does not enable dialing.
+For hostname endpoints, the built-in checks enforce syntax and port, not the
+resolved IP's deployment suitability. A policy that checks only the hostname or
+port can still allow loopback, metadata or unwanted private destinations. The
+static allowlist below approves exact sockets; broader policies must explicitly
+evaluate every resolved IPv4/IPv6 address and the deployment's intended ranges.
+There is no automatic blanket private-range deny, since legitimate clusters
+often use private networks.
+
+Calling `configure_peer` for an unchanged address deliberately **promotes an
+advertised entry to a local pin**, including an unchanged `None` address. It
+preserves the current status and connection binding, but subsequent remote
+endpoint replacements are denied even if the policy permits them. Unchanged/
+`None` advertisements remain idempotent. Only trusted configuration can replace
+that pin; use `advertise`, not `configure_peer`, to repeat untrusted membership
+information without claiming local authority.
+
+Endpoint syntax is bounded ASCII `host:port` or `[IPv6]:port`, with a nonzero
+`u16` port. DNS labels must be nonempty alphanumeric/hyphen labels without
+leading/trailing hyphens; schemes, userinfo, paths, queries, whitespace and
+control characters are rejected. Numeric-looking DNS names are not treated as
+trusted IP literals: validate the resulting socket. This is not a general URI
+parser. Limits are 1024 UTF-8 bytes per node ID (no control characters), 2048
+bytes per endpoint, and 4096 known peers. Invalid/denied requests leave state
+unchanged. After directory mutex poisoning, guarded operations return errors,
+infallible queries log an error and return `None`/empty/zero/false, and legacy
+`set_status`/`remove_peer` log an error and perform no mutation. This applies
+across clones: no directory method recovers or exposes the possibly inconsistent
+state, clears poisoning, or panics solely because the lock is poisoned.
+An empty infallible query is therefore not proof of an empty healthy cluster;
+use fallible guarded operations for admission and monitor the error logs.
+Rebuild directory/runtime state from trusted configuration rather than resuming
+the poisoned state.
+
+For example, this receiver-owned static IP allowlist permits only verified
+self-advertisement at an approved endpoint, and only the corresponding resolved
+destination. It deliberately does not enable remote disconnect:
+
+```rust,no_run
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use dactor::{NodeDirectory, NodeId, PeerDirectoryPolicy, PeerEndpoint, VerifiedPeer};
+
+struct ApprovedEndpoints(HashMap<NodeId, SocketAddr>);
+impl PeerDirectoryPolicy for ApprovedEndpoints {
+    fn allows_advertisement(
+        &self, caller: Option<&VerifiedPeer>, node: &NodeId,
+        endpoint: Option<&PeerEndpoint>,
+    ) -> bool {
+        caller.is_some_and(|peer| peer.node_id() == node)
+            && self.0.get(node).is_some_and(|approved| {
+                endpoint.is_some_and(|ep| ep.address() == approved.to_string())
+            })
+    }
+
+    fn allows_destination(
+        &self, node: &NodeId, _: &PeerEndpoint, destination: SocketAddr,
+    ) -> bool {
+        self.0.get(node) == Some(&destination)
+    }
+}
+
+let node = NodeId("worker-1".into());
+let socket: SocketAddr = "10.1.2.3:4697".parse()?;
+let mut directory = NodeDirectory::new();
+directory.set_policy(Arc::new(ApprovedEndpoints(
+    HashMap::from([(node.clone(), socket)]),
+)))?;
+directory.configure_peer(node, Some(socket.to_string()))?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+In an adapter, install the policy with `with_peer_directory_policy(Arc::new(..))?`
+or `node_directory_mut().set_policy(..)?`. All directory clones/native system
+actors share state and policy changes, including changes after startup.
+Do not replace the entire value through `node_directory_mut()` or independently
+reconfigure a native actor after startup: those trusted raw capabilities can
+deliberately split the shared scope. Mutate the existing shared directory instead.
+Callbacks run outside the directory mutex and must be bounded. Treat policy
+configuration as immutable; install a replacement with `set_policy` when it
+changes so in-progress connection setup is invalidated. Every `set_policy` call
+invalidates earlier policy snapshots, even when reinstalling the same `Arc`.
+Admission rechecks only the target peer's revision and the policy revision after
+the callback: unrelated peer connections/updates do not force a retry. Same-peer
+changes (including pin promotion/connection replacement) and policy changes
+still reject a stale admission. Capacity limits are rechecked under the lock.
+
+### Integrating a real transport
+
+The adapters do not supply a production outbound dialer. The transport consumer
+must integrate this sequence; the in-memory transport and tonic test-harness
+control clients are not proof of end-to-end outbound request protection:
+
+1. Establish trust in local configuration/discovery and configure the expected
+   peer/endpoint. Capture `directory.connection_target(&node)?` **before** starting
+   connection setup, not after the handshake. The opaque target binds the
+   directory, peer, endpoint generation and installed policy.
+2. Resolve `target.endpoint()` using bounded deployment-controlled resolution.
+   For **each** candidate/retry/redirect, call
+   `directory.validate_destination(&target, resolved_socket)?` and connect
+   directly to that exact returned `SocketAddr`. Do not resolve the hostname
+   again or let a proxy/redirect pick a different destination. Port and literal
+   IP mismatches are rejected before the deployment policy. Explicitly decide
+   which private cluster ranges, loopback, link-local/metadata addresses, IPv4,
+   IPv6 and ports are allowed; rejecting all private networks is often wrong
+   for clusters. Bound connection attempts, DNS, handshakes and timeouts externally.
+3. Perform the real transport/TLS handshake and dactor version compatibility
+   checks. Construct one `RemoteSession` per physical connection; clones must
+   share it. Even with authentication off, use an opaque session such as
+   `RemoteSession::new(Arc::new(()))` to distinguish connection lifetimes. This
+   is bookkeeping, not a credential or proof of identity.
+4. Call `runtime.confirm_peer_connected(&target, &session)?` only after success.
+   Required authentication verifies this connection's identity equals the
+   expected node in **all** authorization rollout modes. With authentication
+   off, the status can become `Connected`, but `is_authenticated` remains false.
+   Endpoint/policy changes or closed sessions reject confirmation; close the
+   socket and restart setup with a fresh target. Unrelated peer updates do not
+   invalidate this target. Confirmation does not itself dial or perform version
+   negotiation.
+5. On close/failure call `runtime.confirm_peer_disconnected(&node, &session)?`.
+   This closes that opaque session and reclaims its watch subscriptions even
+   when it never became the current binding. Late teardown cannot clear a newer
+   connection. Never reuse a closed session; capture a fresh target for reconnect.
+
+The directory tracks **one current session per node**, not every open socket or
+a connection pool. A second successful confirmation replaces that binding; it
+does **not** close the first socket or mark its session closed. Serialize
+replacement and drain/close older sockets in the transport. Their eventual
+teardown returns no current-binding transition (`false` from core
+`confirm_disconnected`) and cannot disconnect the replacement. Do not treat
+`Connected` as an inventory of all open connections.
+
+Only confirmed status transitions emit adapter `NodeJoined`/`NodeLeft` events.
+An explicitly permitted remote administrative disconnect can also emit
+`NodeLeft`, including native `DisconnectPeer` messages on runtime-owned actors.
+Runtime hooks, synchronous/routed disconnects and configured native actors share
+one membership dispatcher: directory transitions and their events are published
+in commit order, not concurrently. Subscriber callbacks run without holding the
+directory or dispatcher mutex. Same-thread callback reentry may commit another
+transition, but its event is deferred until every subscriber has received the
+current event. Slow callbacks apply backpressure to other membership callers;
+do not synchronously wait in a callback for another thread's membership update.
+Trusted raw directory operations do not synthesize adapter events, and manually
+emitted events do not participate in this ordering guarantee.
+Pins, policy changes and local overrides do not close sockets or retroactively
+revoke application traffic; the consumer owns draining/revalidation.
+Validation cannot atomically lock configuration across an external socket dial:
+confirmation rechecks the target, but use transport-level egress enforcement
+where an already-authorized in-flight attempt must also be prevented.
+
+### Peer-directory migration and source compatibility
+
+Wire schemas/identifiers are unchanged, but old deployments that relied on
+arbitrary remote membership updates must now configure receiver authority.
+Replace trusted `connect_peer`-as-connected call sites with the transport
+sequence above; do not make a blanket permissive policy just to restore
+advertisement-based `Connected` status. Replace transport-close calls to
+`disconnect_peer` with `confirm_peer_disconnected`.
+
+`get_peer()` now returns `Option<PeerInfo>` and `peers_with_status()` returns
+`Vec<PeerInfo>`, both **owned snapshots**; remove downstream `.cloned()` and
+borrowed-type annotations. `NodeDirectory::clone()` shares state, not an
+independent map. Native actors use the runtime's same directory.
+Ractor adds `NodeDirectoryMsg::{Configure, ConfigureEvents, TryConnectPeer}`,
+which requires updating downstream exhaustive matches. Its native directory
+actor state is now `(NodeDirectory, Option<RactorClusterEvents>)`; custom state
+integrations must adapt. Kameo adds `ConfigureNodeDirectory`,
+`ConfigureNodeDirectoryEvents` and `TryConnectPeer`; Coerce adds
+`NodeDirectoryActor::{with_directory, with_events}` and `TryConnectPeer`.
+Runtime startup installs the shared event sink before exposing native references;
+standalone native actors need the same sink configuration to publish events.
+Legacy unit-returning native advertisements/disconnects log
+denials; use fallible `TryConnectPeer` or guarded directory methods when the
+caller needs admission results.
+
+Kubernetes pod discovery and both Azure discovery paths format parsed IP
+addresses with their selected ports, including brackets around IPv6 literals
+(for example `[fd00::1]:9000`). Their results can be passed directly to
+`configure_peer`; invalid IP data is reported as a discovery error.
+
+Native configuration messages, `add_peer`, `set_status`, `remove_peer` and
+`configure_peer` remain **trusted local capabilities**, not remote ingress.
+`add_peer` now validates/bounds configuration and logs rejected additions;
+prefer fallible `configure_peer`. No network-compromise claim can rely on raw
+local overrides or on a consumer transport that skips the documented boundary.
 
 ## Spawn resource admission
 

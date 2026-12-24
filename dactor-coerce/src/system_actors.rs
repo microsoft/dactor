@@ -393,13 +393,27 @@ impl Handler<GetActiveCount> for CancelManagerActor {
 /// Native coerce actor wrapping [`NodeDirectory`].
 pub struct NodeDirectoryActor {
     directory: NodeDirectory,
+    events: Option<crate::cluster::CoerceClusterEvents>,
 }
 
 impl NodeDirectoryActor {
+    /// Wrap the runtime's shared directory.
+    pub fn with_directory(directory: NodeDirectory) -> Self {
+        Self {
+            directory,
+            events: None,
+        }
+    }
+    /// Share the runtime's ordered membership event sink.
+    pub fn with_events(mut self, events: crate::cluster::CoerceClusterEvents) -> Self {
+        self.events = Some(events);
+        self
+    }
     /// Create a new `NodeDirectoryActor`.
     pub fn new() -> Self {
         Self {
             directory: NodeDirectory::new(),
+            events: None,
         }
     }
 }
@@ -413,10 +427,28 @@ impl Default for NodeDirectoryActor {
 #[async_trait::async_trait]
 impl Actor for NodeDirectoryActor {}
 
-/// Message: register a peer node as connected.
+/// Advertise a peer under receiver policy; logs rejection, never confirms a connection.
 pub struct ConnectPeer {
     pub peer_id: NodeId,
     pub address: Option<String>,
+}
+
+/// Fallible local advertisement; applies receiver policy without marking connected.
+pub struct TryConnectPeer(pub ConnectPeer);
+
+impl Message for TryConnectPeer {
+    type Result = Result<(), dactor::SerializationError>;
+}
+
+#[async_trait::async_trait]
+impl Handler<TryConnectPeer> for NodeDirectoryActor {
+    async fn handle(
+        &mut self,
+        msg: TryConnectPeer,
+        _ctx: &mut ActorContext,
+    ) -> Result<(), dactor::SerializationError> {
+        self.directory.advertise(msg.0.peer_id, msg.0.address, None)
+    }
 }
 
 impl Message for ConnectPeer {
@@ -426,19 +458,13 @@ impl Message for ConnectPeer {
 #[async_trait::async_trait]
 impl Handler<ConnectPeer> for NodeDirectoryActor {
     async fn handle(&mut self, msg: ConnectPeer, _ctx: &mut ActorContext) {
-        if let Some(existing) = self.directory.get_peer(&msg.peer_id) {
-            let resolved = msg.address.or_else(|| existing.address.clone());
-            self.directory.remove_peer(&msg.peer_id);
-            self.directory.add_peer(msg.peer_id.clone(), resolved);
-        } else {
-            self.directory.add_peer(msg.peer_id.clone(), msg.address);
+        if let Err(error) = self.directory.advertise(msg.peer_id, msg.address, None) {
+            tracing::warn!(%error, "native peer advertisement rejected");
         }
-        self.directory
-            .set_status(&msg.peer_id, PeerStatus::Connected);
     }
 }
 
-/// Message: mark a peer as disconnected.
+/// Request receiver-policy-controlled administrative invalidation.
 pub struct DisconnectPeer(pub NodeId);
 
 impl Message for DisconnectPeer {
@@ -448,7 +474,18 @@ impl Message for DisconnectPeer {
 #[async_trait::async_trait]
 impl Handler<DisconnectPeer> for NodeDirectoryActor {
     async fn handle(&mut self, msg: DisconnectPeer, _ctx: &mut ActorContext) {
-        self.directory.set_status(&msg.0, PeerStatus::Disconnected);
+        let update = || {
+            self.directory
+                .request_disconnect(&msg.0, None)
+                .map(|changed| changed.then(|| dactor::ClusterEvent::NodeLeft(msg.0.clone())))
+        };
+        let result = match &self.events {
+            Some(events) => events.update_membership(update),
+            None => update().map(|_| ()),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "native peer disconnect rejected");
+        }
     }
 }
 
@@ -504,6 +541,6 @@ impl Message for GetPeerInfo {
 #[async_trait::async_trait]
 impl Handler<GetPeerInfo> for NodeDirectoryActor {
     async fn handle(&mut self, msg: GetPeerInfo, _ctx: &mut ActorContext) -> Option<PeerInfo> {
-        self.directory.get_peer(&msg.0).cloned()
+        self.directory.get_peer(&msg.0)
     }
 }

@@ -353,10 +353,12 @@ impl DiscoveredPeer {
 pub trait ClusterDiscovery: Send + Sync + 'static {
     /// Discover peers to connect to.
     ///
-    /// Returns a list of [`DiscoveredPeer`]s. The runtime will compare this
-    /// against currently connected peers and attempt to connect new ones
-    /// via [`verify_peer_identity`](crate::verify_peer_identity) and
-    /// `connect_peer` on the adapter runtime.
+    /// Returns candidate [`DiscoveredPeer`]s; discovery is not proof of connectivity.
+    /// The consumer transport owns trust in the discovery source, authoritative
+    /// directory configuration, resolution/destination validation, actual dialing,
+    /// version checks, and the adapter's `confirm_peer_connected` hook. Capture a
+    /// [`NodeDirectory::connection_target`](crate::NodeDirectory::connection_target)
+    /// before connection setup. `connect_peer` only admits an advertisement.
     async fn discover(&self) -> Result<Vec<DiscoveredPeer>, DiscoveryError>;
 }
 
