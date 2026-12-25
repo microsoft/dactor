@@ -3,7 +3,7 @@
 //! A [`VirtualPoolRef`] serializes all routing decisions through a single
 //! tokio task, providing zero-contention metrics and feed affinity.
 //! Callers interact with it via the [`ActorRef<A>`] trait, just like a
-//! regular actor reference or [`PoolRef`].
+//! regular actor reference or [`crate::pool::PoolRef`].
 //!
 //! # Architecture
 //!
@@ -13,7 +13,7 @@
 //!
 //! The router task receives type-erased closures ("ops") through a bounded
 //! mpsc channel (default capacity
-//! [`DEFAULT_ROUTER_CAPACITY`](crate::virtual_pool::DEFAULT_ROUTER_CAPACITY)),
+//! [`crate::virtual_pool::DEFAULT_ROUTER_CAPACITY`]),
 //! selects a
 //! worker using the configured [`PoolRouting`] strategy, and invokes the
 //! closure with the chosen worker reference.

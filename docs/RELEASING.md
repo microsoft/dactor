@@ -8,6 +8,13 @@ This document describes the branch and tag workflow for publishing new versions 
 - All CI checks pass.
 - Version numbers in all `Cargo.toml` files are updated and consistent.
 
+## Next coordinated release: 0.4.0
+
+0.4.0 is the existing unpublished workspace version, following published 0.3.3.
+Retain this minor bump for the breaking API, dependency and admission changes.
+See [release and upgrade notes](releases/0.4.0.md). Release PRs prepare metadata
+and documentation; merge and validate them before tagging or publishing.
+
 ## Release Workflow
 
 ### 1. Create a release branch
@@ -32,9 +39,14 @@ Publish in dependency order (core first, then adapters):
 
 ```bash
 cargo publish -p dactor
+cargo publish -p dactor-test-harness
 cargo publish -p dactor-ractor
 cargo publish -p dactor-kameo
 cargo publish -p dactor-coerce
+cargo publish -p dactor-mock
+cargo publish -p dactor-discover-k8s
+cargo publish -p dactor-discover-aws
+cargo publish -p dactor-discover-azure
 ```
 
 Wait for each crate to be indexed before publishing the next one (crates.io may take a few seconds).
@@ -49,7 +61,8 @@ gh release create vX.Y.Z --title "vX.Y.Z" --notes "Release notes here"
 
 When starting work on the next version:
 
-1. Bump versions in all `Cargo.toml` files (workspace root + each crate).
+1. Bump `[workspace.package].version` and internal dependency requirements in
+   the root `Cargo.toml`; members inherit these versions.
 2. Update inter-crate dependency versions to match.
 3. Commit: `chore: bump version to X.Y.Z`.
 
